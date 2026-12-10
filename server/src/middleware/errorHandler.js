@@ -1,5 +1,7 @@
 import { AppError } from '../errors/AppError.js';
 import { AuthenticationServiceError } from '../services/authServiceUtils.js';
+import { LockerServiceError } from '../services/lockerService.js';
+import { isAuthPath } from './authHttpSecurity.js';
 
 const errorResponses = Object.freeze({
   AUTHENTICATION_FAILED: [401, 'Invalid phone number or password.'],
@@ -32,6 +34,26 @@ const errorResponses = Object.freeze({
   STAFF_IDENTITY_CONFLICT: [409, 'A staff account with these identity details already exists.'],
 });
 
+const lockerServiceErrorResponses = Object.freeze({
+  INVALID_INPUT: [400, 'Request input is invalid.'],
+  NOT_AUTHORIZED: [403, 'You are not authorized to perform this operation.'],
+  MEMBER_NOT_FOUND: [404, 'Member was not found.'],
+  LOCKER_NOT_FOUND: [404, 'Locker was not found.'],
+  LOCKER_NUMBER_CONFLICT: [409, 'A locker with that number already exists.'],
+  MEMBER_ALREADY_ASSIGNED: [409, 'Member is already assigned to a locker.'],
+  LOCKER_SLOT_OCCUPIED: [409, 'The selected locker slot is already occupied.'],
+  MEMBER_ARCHIVED: [409, 'Archived Members cannot have locker assignments changed.'],
+  MEMBER_ALREADY_ARCHIVED: [409, 'Member is already archived.'],
+  CONCURRENT_MODIFICATION: [409, 'The resource changed during the operation. Retry the request.'],
+  LEGACY_DUPLICATE_ASSIGNMENT: [409, 'The Member has multiple existing locker assignments requiring review.'],
+  LEGACY_LOCKER_AMBIGUOUS: [409, 'The locker has duplicate records requiring review.'],
+  MEMBER_DATA_INVALID: [500, 'An unexpected server error occurred.'],
+  MEMBER_VERSION_INVALID: [500, 'An unexpected server error occurred.'],
+  MEMBER_VERSION_EXHAUSTED: [500, 'An unexpected server error occurred.'],
+  LEGACY_LOCKER_INVALID: [500, 'An unexpected server error occurred.'],
+  LEGACY_ASSIGNMENT_INVALID: [500, 'An unexpected server error occurred.'],
+});
+
 export function createErrorHandler(logger) {
   return function errorHandler(error, req, res, _next) {
     void _next;
@@ -51,12 +73,17 @@ export function createErrorHandler(logger) {
     } else if (error instanceof AuthenticationServiceError) {
       const [statusCode, message] = errorResponses[error.code] || [500, 'An unexpected server error occurred.'];
       normalized = new AppError(message, statusCode, error.code);
+    } else if (error instanceof LockerServiceError) {
+      const [statusCode, message] = lockerServiceErrorResponses[error.code]
+        || [500, 'An unexpected server error occurred.'];
+      const code = statusCode === 500 ? 'INTERNAL_ERROR' : error.code;
+      normalized = new AppError(message, statusCode, code);
     } else if (
-      isAuthOrStaffRequest(req)
+      isLegacyAuthOrStaffPath(req.path)
       && (error instanceof TypeError || error instanceof RangeError)
     ) {
       normalized = new AppError('Request input is invalid.', 400, 'VALIDATION_ERROR');
-    } else if (isStorageError(error) && isAuthOrStaffRequest(req)) {
+    } else if (isStorageError(error) && isAuthPath(req.path)) {
       normalized = new AppError('Authentication is temporarily unavailable.', 503, 'AUTH_STORAGE_UNAVAILABLE');
     } else if (!(error instanceof AppError)) {
       normalized = new AppError('An unexpected server error occurred.', 500, 'INTERNAL_ERROR');
@@ -88,7 +115,7 @@ export function createErrorHandler(logger) {
     };
     if (safeDetails !== undefined) response.error.details = safeDetails;
     if (!res.headersSent) {
-      if (isAuthOrStaffRequest(req)) {
+      if (isAuthPath(req.path)) {
         res.setHeader('Cache-Control', 'no-store, private');
         res.setHeader('Pragma', 'no-cache');
         res.setHeader('Expires', '0');
@@ -104,9 +131,8 @@ export function createErrorHandler(logger) {
   };
 }
 
-function isAuthOrStaffRequest(req) {
-  return req.path.startsWith('/api/auth')
-    || req.path.startsWith('/api/staff');
+function isLegacyAuthOrStaffPath(path) {
+  return path.startsWith('/api/auth') || path.startsWith('/api/staff');
 }
 
 function isStorageError(error) {

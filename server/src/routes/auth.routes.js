@@ -29,6 +29,13 @@ import {
 import { csrfTokensMatch } from '../services/csrfService.js';
 import { AppError } from '../errors/AppError.js';
 import {
+  archiveMember,
+  assignMemberToLocker,
+  createLocker,
+  reassignMemberLocker,
+  releaseLockerSlot,
+} from '../services/lockerService.js';
+import {
   createClientIpMiddleware,
   parseAuthCookies,
 } from '../middleware/authHttpSecurity.js';
@@ -101,6 +108,16 @@ function requireOwner(req, _res, next) {
   return next();
 }
 
+function requireLockerStaff(req, _res, next) {
+  if (!['owner', 'receptionist'].includes(req.auth?.staff?.role)) {
+    return next(new AuthenticationServiceError(
+      'NOT_AUTHORIZED',
+      'An active Owner or Receptionist account is required.',
+    ));
+  }
+  return next();
+}
+
 function requireSessionCsrf(req, _res, next) {
   if (!csrfTokensMatch(req.headers['x-csrf-token'], req.auth?.csrfToken)) {
     return next(new AuthenticationServiceError('CSRF_INVALID', 'Request could not be verified.'));
@@ -115,6 +132,29 @@ function requestObjectId(value, label) {
   return value;
 }
 
+function requestPositiveInteger(value, label, maximum = Number.MAX_SAFE_INTEGER) {
+  if (
+    typeof value !== 'number'
+    || !Number.isSafeInteger(value)
+    || value <= 0
+    || value > maximum
+  ) {
+    throw new AppError(`${label} is invalid.`, 400, 'VALIDATION_ERROR');
+  }
+  return value;
+}
+
+function requestPathInteger(value, label, maximum = Number.MAX_SAFE_INTEGER) {
+  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) {
+    throw new AppError(`${label} is invalid.`, 400, 'VALIDATION_ERROR');
+  }
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed > maximum) {
+    throw new AppError(`${label} is invalid.`, 400, 'VALIDATION_ERROR');
+  }
+  return parsed;
+}
+
 function success(res, status, data) {
   return res.status(status).json({ status: 'ok', data });
 }
@@ -124,6 +164,98 @@ export function createAuthRouter({ config, rateLimiter }) {
   const requireSession = createRequireSession(config);
   router.use(parseAuthCookies);
   router.use(createClientIpMiddleware(config));
+
+  router.post(
+    '/lockers',
+    requireSession,
+    requireLockerStaff,
+    requireSessionCsrf,
+    asyncRoute(async (req, res) => {
+      const body = bodyObject(req);
+      allowFields(body, ['number']);
+      const locker = await createLocker({
+        number: requestPositiveInteger(body.number, 'Locker number'),
+        actorSessionToken: req.auth.sessionToken,
+      });
+      return success(res, 201, locker);
+    }),
+  );
+
+  router.post(
+    '/lockers/:lockerNumber/slots/:slotNumber/assignment',
+    requireSession,
+    requireLockerStaff,
+    requireSessionCsrf,
+    asyncRoute(async (req, res) => {
+      const body = bodyObject(req);
+      allowFields(body, ['memberId']);
+      const result = await assignMemberToLocker({
+        lockerNumber: requestPathInteger(req.params.lockerNumber, 'Locker number'),
+        slotNumber: requestPathInteger(req.params.slotNumber, 'Slot number', 4),
+        memberId: requestObjectId(body.memberId, 'Member identifier'),
+        actorSessionToken: req.auth.sessionToken,
+      });
+      return success(res, 201, result);
+    }),
+  );
+
+  router.post(
+    '/locker-assignments/reassign',
+    requireSession,
+    requireLockerStaff,
+    requireSessionCsrf,
+    asyncRoute(async (req, res) => {
+      const body = bodyObject(req);
+      allowFields(body, ['memberId', 'lockerNumber', 'slotNumber']);
+      const result = await reassignMemberLocker({
+        memberId: requestObjectId(body.memberId, 'Member identifier'),
+        lockerNumber: requestPositiveInteger(body.lockerNumber, 'Locker number'),
+        slotNumber: requestPositiveInteger(body.slotNumber, 'Slot number', 4),
+        actorSessionToken: req.auth.sessionToken,
+      });
+      return success(res, 200, result);
+    }),
+  );
+
+  router.delete(
+    '/lockers/:lockerNumber/slots/:slotNumber/assignment',
+    requireSession,
+    requireLockerStaff,
+    requireSessionCsrf,
+    asyncRoute(async (req, res) => {
+      allowFields(bodyObject(req), []);
+      const result = await releaseLockerSlot({
+        lockerNumber: requestPathInteger(req.params.lockerNumber, 'Locker number'),
+        slotNumber: requestPathInteger(req.params.slotNumber, 'Slot number', 4),
+        actorSessionToken: req.auth.sessionToken,
+      });
+      return success(res, 200, result);
+    }),
+  );
+
+  router.post(
+    '/members/:memberId/archive',
+    requireSession,
+    requireOwner,
+    requireSessionCsrf,
+    asyncRoute(async (req, res) => {
+      const body = bodyObject(req);
+      allowFields(body, ['reason']);
+      if (
+        typeof body.reason !== 'string'
+        || !body.reason.trim()
+        || [...body.reason].length > 500
+      ) {
+        throw new AppError('Archive reason is invalid.', 400, 'VALIDATION_ERROR');
+      }
+      const result = await archiveMember({
+        memberId: requestObjectId(req.params.memberId, 'Member identifier'),
+        reason: body.reason,
+        actorSessionToken: req.auth.sessionToken,
+      });
+      return success(res, 200, result);
+    }),
+  );
 
   router.post('/auth/login', asyncRoute(async (req, res) => {
     if (!config.activeCsrfKeyId || !config.csrfKeyRing?.[config.activeCsrfKeyId]) {

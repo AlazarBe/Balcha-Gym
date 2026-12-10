@@ -6,7 +6,11 @@ const MUTATION_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 function matchesAuthPath(path) {
   const normalizedPath = path.toLowerCase();
   return normalizedPath.startsWith('/api/auth/') || normalizedPath === '/api/auth'
-    || normalizedPath.startsWith('/api/staff/') || normalizedPath === '/api/staff';
+    || normalizedPath.startsWith('/api/staff/') || normalizedPath === '/api/staff'
+    || normalizedPath.startsWith('/api/lockers/') || normalizedPath === '/api/lockers'
+    || normalizedPath.startsWith('/api/locker-assignments/')
+    || normalizedPath === '/api/locker-assignments'
+    || normalizedPath.startsWith('/api/members/') || normalizedPath === '/api/members';
 }
 
 function matchesAuthLikePath(path) {
