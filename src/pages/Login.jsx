@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { useAuth } from '../context/AuthContext';
+import { useAuth } from '../context/authContext';
 import BalchaLogo from '../components/BalchaLogo';
 import LanguageSelector from '../components/LanguageSelector';
 import { Lock, Phone, ShieldAlert, ArrowRight, ShieldCheck, UserCheck, KeyRound } from 'lucide-react';

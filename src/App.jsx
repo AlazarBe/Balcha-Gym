@@ -1,19 +1,13 @@
 // src/App.jsx
-import React, { useState, useEffect } from 'react';
+import { lazy, Suspense, useState, useEffect } from 'react';
 import { BrowserRouter, Routes, Route, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { AuthProvider, useAuth } from './context/AuthContext';
-import { ThemeProvider, useTheme } from './context/ThemeContext';
+import { AuthProvider } from './context/AuthContext';
+import { useAuth } from './context/authContext';
+import { ThemeProvider } from './context/ThemeContext';
+import { useTheme } from './context/themeContext';
 import { isGymOpenNow } from './api/client';
 
-import Dashboard from './pages/Dashboard';
-import Attendance from './pages/Attendance';
-import Register from './pages/Register';
-import ScanCheckIn from './pages/ScanCheckIn';
-import MemberProfile from './pages/MemberProfile';
-import StaffManagement from './pages/StaffManagement';
-import Lockers from './pages/Lockers';
-import Login from './pages/Login';
 import ProtectedRoute from './components/ProtectedRoute';
 import BalchaLogo from './components/BalchaLogo';
 import LanguageSelector from './components/LanguageSelector';
@@ -25,7 +19,6 @@ import {
   CalendarCheck,
   Clock,
   ShieldCheck,
-  ShieldAlert,
   Sun,
   Moon,
   Menu,
@@ -36,6 +29,26 @@ import {
   Layers,
 } from 'lucide-react';
 
+const Dashboard = lazy(() => import('./pages/Dashboard'));
+const Attendance = lazy(() => import('./pages/Attendance'));
+const Register = lazy(() => import('./pages/Register'));
+const ScanCheckIn = lazy(() => import('./pages/ScanCheckIn'));
+const MemberProfile = lazy(() => import('./pages/MemberProfile'));
+const StaffManagement = lazy(() => import('./pages/StaffManagement'));
+const Lockers = lazy(() => import('./pages/Lockers'));
+const Login = lazy(() => import('./pages/Login'));
+
+function RouteLoadingFallback() {
+  return (
+    <div className="flex min-h-[240px] items-center justify-center p-8" role="status">
+      <div className="flex items-center gap-3 text-sm font-bold text-gym-muted">
+        <span className="h-5 w-5 animate-spin rounded-full border-2 border-gym-border border-t-amber-500" />
+        Loading...
+      </div>
+    </div>
+  );
+}
+
 function Navigation() {
   const { t } = useTranslation();
   const { user, logout, isOwner } = useAuth();
@@ -45,10 +58,6 @@ function Navigation() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const location = useLocation();
   const navigate = useNavigate();
-
-  useEffect(() => {
-    setMobileMenuOpen(false);
-  }, [location.pathname]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -164,6 +173,7 @@ function Navigation() {
           <NavLink
             to="/"
             end
+            onClick={() => setMobileMenuOpen(false)}
             className={({ isActive }) =>
               `flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs md:text-sm font-bold tracking-wide transition-all focus:outline-none focus:ring-2 focus:ring-amber-500 ${
                 isActive
@@ -178,6 +188,7 @@ function Navigation() {
 
           <NavLink
             to="/scan"
+            onClick={() => setMobileMenuOpen(false)}
             className={({ isActive }) =>
               `flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs md:text-sm font-bold tracking-wide transition-all focus:outline-none focus:ring-2 focus:ring-amber-500 ${
                 isActive
@@ -192,6 +203,7 @@ function Navigation() {
 
           <NavLink
             to="/register"
+            onClick={() => setMobileMenuOpen(false)}
             className={({ isActive }) =>
               `flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs md:text-sm font-bold tracking-wide transition-all focus:outline-none focus:ring-2 focus:ring-amber-500 ${
                 isActive
@@ -206,6 +218,7 @@ function Navigation() {
 
           <NavLink
             to="/attendance"
+            onClick={() => setMobileMenuOpen(false)}
             className={({ isActive }) =>
               `flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs md:text-sm font-bold tracking-wide transition-all focus:outline-none focus:ring-2 focus:ring-amber-500 ${
                 isActive
@@ -220,6 +233,7 @@ function Navigation() {
 
           <NavLink
             to="/lockers"
+            onClick={() => setMobileMenuOpen(false)}
             className={({ isActive }) =>
               `flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs md:text-sm font-bold tracking-wide transition-all focus:outline-none focus:ring-2 focus:ring-amber-500 ${
                 isActive
@@ -236,6 +250,7 @@ function Navigation() {
           {isOwner && (
             <NavLink
               to="/staff"
+              onClick={() => setMobileMenuOpen(false)}
               className={({ isActive }) =>
                 `flex items-center justify-between px-3.5 py-2.5 rounded-xl text-xs md:text-sm font-bold tracking-wide transition-all focus:outline-none focus:ring-2 focus:ring-amber-500 mt-2 border-t border-gym-border/40 pt-3 ${
                   isActive
@@ -288,79 +303,85 @@ function Navigation() {
   );
 }
 
+function AppRoutes() {
+  const { pathname } = useLocation();
+  return (
+    <>
+      <Navigation key={pathname} />
+      <main className="flex-1 min-w-0 overflow-y-auto">
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <Routes>
+            <Route path="/login" element={<Login />} />
+            <Route
+              path="/"
+              element={
+                <ProtectedRoute>
+                  <Dashboard />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/register"
+              element={
+                <ProtectedRoute>
+                  <Register />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/scan"
+              element={
+                <ProtectedRoute>
+                  <ScanCheckIn />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/attendance"
+              element={
+                <ProtectedRoute>
+                  <Attendance />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/members/:id"
+              element={
+                <ProtectedRoute>
+                  <MemberProfile />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/lockers"
+              element={
+                <ProtectedRoute>
+                  <Lockers />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/staff"
+              element={
+                <ProtectedRoute requiredRole="admin">
+                  <StaffManagement />
+                </ProtectedRoute>
+              }
+            />
+          </Routes>
+        </Suspense>
+      </main>
+    </>
+  );
+}
+
 export default function App() {
   return (
     <ThemeProvider>
       <AuthProvider>
         <BrowserRouter>
           <div className="flex flex-col md:flex-row min-h-screen bg-gym-bg text-gym-text font-sans selection:bg-amber-500 selection:text-slate-950 transition-colors">
-            <Navigation />
-            <main className="flex-1 min-w-0 overflow-y-auto">
-              <Routes>
-                {/* Public Route */}
-                <Route path="/login" element={<Login />} />
-
-                {/* Protected Front-Desk & Owner Routes */}
-                <Route
-                  path="/"
-                  element={
-                    <ProtectedRoute>
-                      <Dashboard />
-                    </ProtectedRoute>
-                  }
-                />
-                <Route
-                  path="/register"
-                  element={
-                    <ProtectedRoute>
-                      <Register />
-                    </ProtectedRoute>
-                  }
-                />
-                <Route
-                  path="/scan"
-                  element={
-                    <ProtectedRoute>
-                      <ScanCheckIn />
-                    </ProtectedRoute>
-                  }
-                />
-                <Route
-                  path="/attendance"
-                  element={
-                    <ProtectedRoute>
-                      <Attendance />
-                    </ProtectedRoute>
-                  }
-                />
-                <Route
-                  path="/members/:id"
-                  element={
-                    <ProtectedRoute>
-                      <MemberProfile />
-                    </ProtectedRoute>
-                  }
-                />
-                <Route
-                  path="/lockers"
-                  element={
-                    <ProtectedRoute>
-                      <Lockers />
-                    </ProtectedRoute>
-                  }
-                />
-
-                {/* Protected Owner Only Route */}
-                <Route
-                  path="/staff"
-                  element={
-                    <ProtectedRoute requiredRole="admin">
-                      <StaffManagement />
-                    </ProtectedRoute>
-                  }
-                />
-              </Routes>
-            </main>
+            <AppRoutes />
           </div>
         </BrowserRouter>
       </AuthProvider>

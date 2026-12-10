@@ -1,13 +1,15 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { getMembers, getDashboardSummary, getPendingSmsMembers, autoDispatchSmsReminders, getSmsLogs } from '../api/client';
-import { useAuth } from '../context/AuthContext';
+import { getMembers, getDashboardSummary, getPendingSmsMembers, autoDispatchSmsReminders, getSmsLogs, getSmsReminderPeriod } from '../api/client';
+import { useAuth } from '../context/authContext';
 import { exportMembersToCsv } from '../utils/exportCsv';
+import { formatLocalDate } from '../utils/dateUtils';
+import { isValidEthiopianPhone } from '../utils/phoneUtils';
+import { subscribeToStorageKeys } from '../utils/storageSync';
 import StatusBadge from '../components/StatusBadge';
 import SmsModal from '../components/SmsModal';
 import FinancialSummaryModal from '../components/FinancialSummaryModal';
-import { format } from 'date-fns';
 import {
   Users,
   UserCheck,
@@ -25,17 +27,18 @@ import {
   Download,
   MessageSquare,
   TrendingUp,
-  Crown,
   Send,
   Zap,
   CheckCircle,
   FileText,
   X,
+  Snowflake,
+  Archive,
 } from 'lucide-react';
 
 export default function Dashboard() {
   const { t, i18n } = useTranslation();
-  const { isOwner } = useAuth();
+  const { isOwner, user } = useAuth();
   const [members, setMembers] = useState([]);
   const [summary, setSummary] = useState(null);
   const [activeTab, setActiveTab] = useState('all');
@@ -44,6 +47,7 @@ export default function Dashboard() {
 
   // Automated SMS Engine State
   const [pendingSmsMembers, setPendingSmsMembers] = useState([]);
+  const [smsStorageError, setSmsStorageError] = useState(false);
   const [autoSmsSending, setAutoSmsSending] = useState(false);
   const [autoSmsResult, setAutoSmsResult] = useState(null);
   const [showSmsLogsModal, setShowSmsLogsModal] = useState(false);
@@ -53,58 +57,92 @@ export default function Dashboard() {
   const [smsTargetMember, setSmsTargetMember] = useState(null);
   const [showFinancialModal, setShowFinancialModal] = useState(false);
 
-  async function loadData() {
-    setLoading(true);
-    try {
-      const [summaryData, pendingSms, logs] = await Promise.all([
-        getDashboardSummary(),
-        getPendingSmsMembers(),
-        getSmsLogs(),
-      ]);
-      setSummary(summaryData);
-      setPendingSmsMembers(pendingSms);
-      setSmsLogs(logs);
+  const [reloadNonce, setReloadNonce] = useState(0);
 
-      let params = { q: searchQuery };
-      if (activeTab === 'active') params.status = 'active';
-      else if (activeTab === 'grace_period') params.status = 'grace_period';
-      else if (activeTab === 'expired') params.status = 'expired';
-      else if (activeTab === 'exp_5') params.window = 5;
-      else if (activeTab === 'exp_2') params.window = 2;
-      else if (activeTab === 'exp_0') params.window = 0;
+  useEffect(() => {
+    let active = true;
+    const params = { q: searchQuery };
+    if (activeTab === 'active') params.status = 'active';
+    else if (activeTab === 'grace_period') params.status = 'grace_period';
+    else if (activeTab === 'frozen') params.status = 'frozen';
+    else if (activeTab === 'expired') params.status = 'expired';
+    else if (activeTab === 'archived') params.archivedOnly = true;
+    else if (activeTab === 'exp_5') params.window = 5;
+    else if (activeTab === 'exp_2') params.window = 2;
+    else if (activeTab === 'exp_0') params.window = 0;
 
-      const memberList = await getMembers(params);
-      setMembers(memberList);
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoading(false);
-    }
-  }
+    Promise.all([
+      getDashboardSummary(),
+      getPendingSmsMembers(),
+      getSmsLogs(),
+      getMembers(params),
+    ])
+      .then(([summaryData, pendingSms, logs, memberList]) => {
+        if (!active) return;
+        setSummary(summaryData);
+        setPendingSmsMembers(pendingSms);
+        setSmsLogs(logs);
+        setMembers(memberList);
+        setSmsStorageError(false);
+      })
+      .catch((err) => {
+        if (active) {
+          console.error(err);
+          if (err?.code === 'smsStorageUnavailable') setSmsStorageError(true);
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [activeTab, searchQuery, reloadNonce]);
+
+  useEffect(() => {
+    return subscribeToStorageKeys(
+      ['balcha_gym_members', 'balcha_gym_payments', 'balcha_gym_sms_logs'],
+      () => {
+        setReloadNonce((n) => n + 1);
+      }
+    );
+  }, []);
 
   async function handleRunAutoSms() {
-    if (pendingSmsMembers.length === 0) return;
+    if (!isOwner || pendingSmsMembers.length === 0) return;
     setAutoSmsSending(true);
     setAutoSmsResult(null);
     try {
-      const res = await autoDispatchSmsReminders(i18n.language || 'en');
-      setAutoSmsResult(`Automated Carrier Dispatch Complete! Sent ${res.sentCount} SMS reminders successfully.`);
-      await loadData();
+      const res = await autoDispatchSmsReminders({
+        lang: i18n.language || 'en',
+        actor: user,
+        translate: t,
+      });
+      setAutoSmsResult(t('sms.dispatchComplete', { count: res.sentCount }));
+      setReloadNonce((n) => n + 1);
       setTimeout(() => setAutoSmsResult(null), 5000);
     } catch (err) {
-      alert('Auto-SMS error: ' + err.message);
+      const errorKey =
+        err?.code === 'bulkSmsInProgress'
+          ? 'sms.errors.bulkInProgress'
+          : err?.code === 'ownerAuthorizationRequired'
+          ? 'sms.errors.ownerAuthorizationRequired'
+          : err?.code === 'staffAuthenticationRequired'
+          ? 'sms.errors.authenticationRequired'
+          : 'sms.errors.dispatchFailed';
+      alert(t(errorKey));
     } finally {
       setAutoSmsSending(false);
     }
   }
 
-  useEffect(() => {
-    loadData();
-  }, [activeTab, searchQuery]);
-
   function handleExportCsv() {
-    if (members.length > 0) {
-      exportMembersToCsv(members, activeTab);
+    if (!isOwner || members.length === 0) return;
+    try {
+      exportMembersToCsv(members, activeTab, user);
+    } catch (err) {
+      alert(err.message);
     }
   }
 
@@ -134,16 +172,18 @@ export default function Dashboard() {
             </button>
           )}
 
-          {/* Export CSV Button */}
-          <button
-            onClick={handleExportCsv}
-            disabled={members.length === 0}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-gym-surface hover:bg-gym-hover border border-gym-border text-xs md:text-sm font-bold text-gym-text transition-all focus:outline-none focus:ring-2 focus:ring-amber-500 shadow-sm disabled:opacity-50"
-            title="Download currently filtered members spreadsheet"
-          >
-            <Download size={15} className="text-emerald-500" />
-            <span>{t('common.exportCsv')}</span>
-          </button>
+          {/* Owner Only Export CSV Button */}
+          {isOwner && (
+            <button
+              onClick={handleExportCsv}
+              disabled={members.length === 0}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-gym-surface hover:bg-gym-hover border border-gym-border text-xs md:text-sm font-bold text-gym-text transition-all focus:outline-none focus:ring-2 focus:ring-amber-500 shadow-sm disabled:opacity-50"
+              title="Download currently filtered members spreadsheet"
+            >
+              <Download size={15} className="text-emerald-500" />
+              <span>{t('common.exportCsv')}</span>
+            </button>
+          )}
 
           <Link
             to="/scan"
@@ -172,22 +212,27 @@ export default function Dashboard() {
           <div>
             <div className="flex items-center gap-2">
               <h3 className="text-xs md:text-sm font-black text-gym-text uppercase tracking-wide">
-                Automated SMS Expiry Engine
+                {t('sms.engineTitle')}
               </h3>
               <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30">
-                Direct SIM / Gateway
+                {t('sms.gateway')}
               </span>
             </div>
             <p className="text-[11px] md:text-xs text-gym-muted mt-0.5">
               {pendingSmsMembers.length > 0
-                ? `⚡ ${pendingSmsMembers.length} active members due for expiration alert (5d, 2d, Today, Grace Period).`
-                : `✅ All active member reminders are up to date for today.`}
+                ? t('sms.pendingCount', { count: pendingSmsMembers.length })
+                : t('sms.allUpToDate')}
             </p>
+            {smsStorageError && (
+              <p role="alert" className="text-[11px] text-red-600 dark:text-red-400 mt-1">
+                {t('sms.errors.storageUnavailable')}
+              </p>
+            )}
           </div>
         </div>
 
         <div className="flex items-center gap-2">
-          {pendingSmsMembers.length > 0 && (
+          {isOwner && pendingSmsMembers.length > 0 && (
             <button
               onClick={handleRunAutoSms}
               disabled={autoSmsSending}
@@ -198,17 +243,22 @@ export default function Dashboard() {
               ) : (
                 <Send size={13} />
               )}
-              <span>{autoSmsSending ? 'Auto-Dispatching...' : `Auto-Send All (${pendingSmsMembers.length})`}</span>
+              <span>{autoSmsSending ? t('sms.autoDispatching') : t('sms.autoDispatch', { count: pendingSmsMembers.length })}</span>
             </button>
+          )}
+          {!isOwner && pendingSmsMembers.length > 0 && (
+            <span className="text-[10px] font-bold uppercase px-2.5 py-1 rounded-lg bg-gym-surface border border-gym-border text-gym-muted">
+              {t('sms.ownerOnly')}
+            </span>
           )}
 
           <button
             onClick={() => setShowSmsLogsModal(true)}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-gym-surface hover:bg-gym-hover border border-gym-border text-xs font-bold text-gym-text transition-all shadow-sm"
-            title="View full history of sent SMS reminders"
+            title={t('sms.ledgerTitle')}
           >
             <FileText size={13} className="text-cyan-500" />
-            <span>SMS Logs ({smsLogs.length})</span>
+            <span>{t('sms.viewLogs', { count: smsLogs.length })}</span>
           </button>
         </div>
       </div>
@@ -222,7 +272,7 @@ export default function Dashboard() {
 
       {/* Stat Metric Cards Grid */}
       {summary && (
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3 mb-6">
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3 mb-6">
           <StatCard
             label={t('dashboard.total')}
             value={summary.total}
@@ -285,6 +335,16 @@ export default function Dashboard() {
             onClick={() => setActiveTab('exp_5')}
           />
           <StatCard
+            label={t('common.frozen')}
+            value={summary.frozen}
+            icon={Snowflake}
+            colorClass="text-cyan-500"
+            borderClass="border-cyan-500/40"
+            bgClass="bg-cyan-500/10"
+            isActive={activeTab === 'frozen'}
+            onClick={() => setActiveTab('frozen')}
+          />
+          <StatCard
             label={t('dashboard.expired')}
             value={summary.expired}
             icon={XCircle}
@@ -339,10 +399,22 @@ export default function Dashboard() {
               onClick={() => setActiveTab('exp_5')}
             />
             <FilterTab
+              label={t('common.frozen')}
+              active={activeTab === 'frozen'}
+              activeClass="bg-cyan-500/15 border-cyan-500 text-cyan-700 dark:text-cyan-300"
+              onClick={() => setActiveTab('frozen')}
+            />
+            <FilterTab
               label={t('dashboard.expired')}
               active={activeTab === 'expired'}
               activeClass="bg-red-500/15 border-red-500 text-red-700 dark:text-red-300"
               onClick={() => setActiveTab('expired')}
+            />
+            <FilterTab
+              label={`${t('sms.archived')} (${summary?.archived ?? 0})`}
+              active={activeTab === 'archived'}
+              activeClass="bg-slate-500/20 border-slate-500 text-gym-text"
+              onClick={() => setActiveTab('archived')}
             />
           </div>
 
@@ -394,7 +466,9 @@ export default function Dashboard() {
                 </tr>
               ) : (
                 members.map((m) => {
-                  const needsReminder = m.status === 'grace_period' || m.status === 'expired' || (m.daysLeft >= 0 && m.daysLeft <= 5);
+                  const needsReminder =
+                    getSmsReminderPeriod(m) !== null &&
+                    isValidEthiopianPhone(m.phone);
 
                   return (
                     <tr key={m._id} className="hover:bg-gym-surface/60 transition-colors">
@@ -415,8 +489,14 @@ export default function Dashboard() {
                               <ArrowUpRight size={12} className="text-gym-dim shrink-0" />
                             </Link>
                             <div className="text-[10px] text-gym-dim">
-                              {t('common.joined')} {format(new Date(m.joinDate), 'MMM d, yyyy')}
+                              {t('common.joined')} {formatLocalDate(m.joinDate, 'MMM d, yyyy')}
                             </div>
+                            {m.isArchived && m.archiveReason && (
+                              <div className="text-[10px] text-slate-400 flex items-center gap-1 mt-0.5 truncate max-w-[220px]" title={m.archiveReason}>
+                                <Archive size={10} className="shrink-0" />
+                                <span className="truncate">{t('sms.archived')} {m.archiveDateKey || ''}: {m.archiveReason}</span>
+                              </div>
+                            )}
                           </div>
                         </div>
                       </td>
@@ -446,24 +526,25 @@ export default function Dashboard() {
                       {/* Expiry Date + Countdown */}
                       <td className="py-3 px-3">
                         <div className="font-bold text-gym-text text-xs">
-                          {format(new Date(m.expiryDate), 'MMM d, yyyy')}
+                          {formatLocalDate(m.expiryDate, 'MMM d, yyyy')}
                         </div>
                         <div
-                          className={`text-[10px] font-bold mt-0.5 ${
-                            m.daysLeft === 0
+                          className={`text-[10px] font-bold mt-0.5 ${m.daysLeft === 0
                               ? 'text-rose-600 dark:text-rose-400'
                               : m.daysLeft > 0 && m.daysLeft <= 5
-                              ? 'text-amber-600 dark:text-amber-400'
-                              : m.daysLeft < 0
-                              ? 'text-red-600 dark:text-red-400'
-                              : 'text-gym-dim'
-                          }`}
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : m.daysLeft !== null && m.daysLeft < 0
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : 'text-gym-dim'
+                            }`}
                         >
-                          {m.daysLeft === 0
-                            ? `🚨 ${t('common.expiresToday')}`
-                            : m.daysLeft > 0
-                            ? `${m.daysLeft} ${t('common.daysRemaining')}`
-                            : `${Math.abs(m.daysLeft)} ${t('common.daysOverdue')}`}
+                          {m.daysLeft === null || m.daysLeft === undefined
+                            ? t('sms.unavailable')
+                            : m.daysLeft === 0
+                              ? `🚨 ${t('common.expiresToday')}`
+                              : m.daysLeft > 0
+                                ? `${m.daysLeft} ${t('common.daysRemaining')}`
+                                : `${Math.abs(m.daysLeft)} ${t('common.daysOverdue')}`}
                         </div>
                       </td>
 
@@ -479,7 +560,7 @@ export default function Dashboard() {
                             <button
                               onClick={() => setSmsTargetMember(m)}
                               className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-[11px] font-bold text-amber-700 dark:text-amber-300 transition-all"
-                              title="Send SMS expiry reminder"
+                              title={t('sms.modalTitle')}
                             >
                               <MessageSquare size={12} />
                               <span>{t('common.sms')}</span>
@@ -535,10 +616,10 @@ export default function Dashboard() {
               </div>
               <div>
                 <h2 className="text-base font-black text-gym-text leading-tight">
-                  SMS Notification Ledger & Delivery History
+                  {t('sms.ledgerTitle')}
                 </h2>
                 <p className="text-xs text-gym-muted">
-                  Log of automated and manual SMS reminders sent to members via direct carrier SIM / Gateway.
+                  {t('sms.ledgerDescription')}
                 </p>
               </div>
             </div>
@@ -546,26 +627,26 @@ export default function Dashboard() {
             <div className="overflow-y-auto flex-1 mt-3">
               {smsLogs.length === 0 ? (
                 <div className="py-12 text-center text-gym-dim text-xs font-medium">
-                  No SMS notifications dispatched yet.
+                  {t('sms.noLogs')}
                 </div>
               ) : (
                 <div className="overflow-x-auto rounded-xl border border-gym-border bg-gym-surface">
                   <table className="w-full text-left text-xs border-collapse">
                     <thead>
                       <tr className="bg-gym-card text-gym-muted uppercase font-bold tracking-wider text-[10px] border-b border-gym-border">
-                        <th className="py-2.5 px-3">Sent At</th>
-                        <th className="py-2.5 px-3">Member</th>
-                        <th className="py-2.5 px-3">Phone</th>
-                        <th className="py-2.5 px-3">Type</th>
-                        <th className="py-2.5 px-3">Message Snippet</th>
-                        <th className="py-2.5 px-3 text-right">Status</th>
+                        <th className="py-2.5 px-3">{t('sms.sentAt')}</th>
+                        <th className="py-2.5 px-3">{t('dashboard.member')}</th>
+                        <th className="py-2.5 px-3">{t('dashboard.phone')}</th>
+                        <th className="py-2.5 px-3">{t('sms.type')}</th>
+                        <th className="py-2.5 px-3">{t('sms.messageSnippet')}</th>
+                        <th className="py-2.5 px-3 text-right">{t('sms.status')}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gym-border">
                       {smsLogs.map((log) => (
                         <tr key={log.id} className="hover:bg-gym-card/60 transition-colors">
                           <td className="py-2.5 px-3 font-mono text-[10px] text-gym-dim whitespace-nowrap">
-                            {format(new Date(log.sentAt), 'MMM d, h:mm a')}
+                            {formatLocalDate(log.sentAt, 'MMM d, h:mm a', '—')}
                           </td>
                           <td className="py-2.5 px-3 font-bold text-gym-text whitespace-nowrap">
                             {log.memberName}
@@ -575,7 +656,7 @@ export default function Dashboard() {
                           </td>
                           <td className="py-2.5 px-3">
                             <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-gym-card border border-gym-border text-gym-muted whitespace-nowrap">
-                              {log.type || 'Automated'}
+                              {log.type || t('sms.engineTitle')}
                             </span>
                           </td>
                           <td className="py-2.5 px-3 text-gym-muted text-[11px] max-w-xs truncate" title={log.message}>
@@ -605,11 +686,10 @@ function StatCard({ label, value, icon: Icon, colorClass, borderClass, bgClass, 
   return (
     <div
       onClick={onClick}
-      className={`rounded-2xl p-3.5 border transition-all cursor-pointer select-none relative overflow-hidden ${
-        isActive
+      className={`rounded-2xl p-3.5 border transition-all cursor-pointer select-none relative overflow-hidden ${isActive
           ? `bg-gym-card ${borderClass} ring-2 ring-amber-500/50 shadow-md`
           : 'bg-gym-card border-gym-border hover:border-gym-border/80 hover:bg-gym-surface/40'
-      }`}
+        }`}
     >
       <div className="flex justify-between items-start mb-1.5">
         <div className={`w-7 h-7 rounded-lg ${bgClass} flex items-center justify-center ${colorClass}`}>
@@ -635,11 +715,10 @@ function FilterTab({ label, active, activeClass = 'bg-amber-500/15 border-amber-
   return (
     <button
       onClick={onClick}
-      className={`px-3 py-1 rounded-lg text-xs transition-all border font-medium focus:outline-none focus:ring-2 focus:ring-amber-500 ${
-        active
+      className={`px-3 py-1 rounded-lg text-xs transition-all border font-medium focus:outline-none focus:ring-2 focus:ring-amber-500 ${active
           ? `${activeClass} shadow-sm font-extrabold`
           : 'bg-gym-surface border-gym-border text-gym-muted hover:text-gym-text hover:bg-gym-hover'
-      }`}
+        }`}
     >
       {label}
     </button>

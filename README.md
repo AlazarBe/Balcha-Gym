@@ -1,5 +1,23 @@
 # React + Vite
 
+## Backend foundation
+
+The Phase 8.2 backend foundation is isolated under `server/`.
+It is intentionally not connected to the existing frontend or localStorage workflows.
+
+See [server/README.md](server/README.md) for backend setup and commands.
+
+## Playwright smoke tests
+
+Run the isolated browser smoke suite with:
+
+```bash
+npm run test:e2e
+```
+
+The suite starts Vite explicitly at `http://127.0.0.1:4174` and uses ephemeral Chromium contexts only.
+It seeds artificial staff/member data in each test context and does not use the user's normal browser profile or application origin.
+
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 
 Currently, two official plugins are available:

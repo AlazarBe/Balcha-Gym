@@ -1,5 +1,4 @@
 // src/components/BalchaLogo.jsx
-import React from 'react';
 import balchaLogoImg from '../assets/Balcha-logo.png';
 
 export default function BalchaLogo({ size = 40, showText = false, subtitle = 'FRONT-DESK PORTAL' }) {

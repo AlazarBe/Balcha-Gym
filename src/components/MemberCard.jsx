@@ -1,12 +1,12 @@
-import React, { useEffect, useState, useRef } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import QRCode from 'qrcode';
-import { format } from 'date-fns';
-import { Printer, Download, ShieldCheck, Repeat, Phone, AlertCircle, Dumbbell } from 'lucide-react';
+import { formatLocalDate } from '../utils/dateUtils';
+import { Printer, Download, ShieldCheck, Repeat } from 'lucide-react';
 import StatusBadge from './StatusBadge';
 import BalchaLogo from './BalchaLogo';
 
-export default function MemberCard({ member, showActions = true, compact = false }) {
+export default function MemberCard({ member, showActions = true }) {
   const { t } = useTranslation();
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [showBack, setShowBack] = useState(false);
@@ -62,7 +62,7 @@ export default function MemberCard({ member, showActions = true, compact = false
           {/* Front Badge */}
           <div className="relative overflow-hidden rounded-xl bg-gradient-to-br from-[#161D2B] via-[#0D121C] to-[#1A1224] border border-[#2B3852] text-white p-3.5 w-[330px] h-[206px] flex flex-col justify-between box-border shrink-0">
             <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-amber-500 via-rose-500 to-emerald-400" />
-            
+
             <div className="flex justify-between items-center">
               <BalchaLogo size={24} showText={true} subtitle="MEMBER ID PASS" />
               <span className="text-[8px] font-black uppercase px-2 py-0.5 rounded-full bg-white/10 border border-white/20 text-amber-300">
@@ -92,7 +92,7 @@ export default function MemberCard({ member, showActions = true, compact = false
                 <div className="text-[10px] text-slate-300">
                   <span className="text-slate-400">Exp: </span>
                   <strong className="text-white">
-                    {format(new Date(member.expiryDate), 'MMM d, yyyy')}
+                    {formatLocalDate(member.expiryDate, 'MMM d, yyyy')}
                   </strong>
                 </div>
                 <div className="mt-1">
@@ -119,7 +119,7 @@ export default function MemberCard({ member, showActions = true, compact = false
           {/* Back Badge (Card Rules & Emergency Contact) */}
           <div className="relative overflow-hidden rounded-xl bg-gradient-to-br from-[#161D2B] via-[#0D121C] to-[#1A1224] border border-[#2B3852] text-white p-3.5 w-[330px] h-[206px] flex flex-col justify-between box-border shrink-0">
             <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-amber-500 via-rose-500 to-emerald-400" />
-            
+
             <div className="flex justify-between items-center">
               <span className="text-[9px] font-black uppercase text-amber-400 tracking-wider">
                 CARD REGULATIONS & TERMS
@@ -191,7 +191,7 @@ export default function MemberCard({ member, showActions = true, compact = false
                 <div className="text-[10px] text-slate-300 flex items-center gap-1">
                   <span className="text-slate-400">Exp:</span>
                   <strong className="text-white font-semibold">
-                    {format(new Date(member.expiryDate), 'MMM d, yyyy')}
+                    {formatLocalDate(member.expiryDate, 'MMM d, yyyy')}
                   </strong>
                 </div>
                 {member.status && (

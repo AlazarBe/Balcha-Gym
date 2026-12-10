@@ -1,14 +1,13 @@
 // src/components/ProtectedRoute.jsx
-import React from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
+import { useAuth } from '../context/authContext';
 import { ShieldAlert } from 'lucide-react';
 
 export default function ProtectedRoute({ children, requiredRole }) {
   const { user } = useAuth();
   const location = useLocation();
 
-  if (!user) {
+  if (!user || (user.status && user.status !== 'active')) {
     // Redirect to login, preserving intended destination
     return <Navigate to="/login" state={{ from: location }} replace />;
   }

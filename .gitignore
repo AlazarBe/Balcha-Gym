@@ -11,6 +11,34 @@ node_modules
 dist
 dist-ssr
 *.local
+.env
+.env.*
+!.env.example
+
+# Generated test output
+/coverage/
+/test-results/
+/playwright-report/
+
+# Local database state and journals use a .local suffix to preserve fixtures
+*.local.db
+*.local.sqlite
+*.local.sqlite3
+*.local.db-journal
+*.local.sqlite-journal
+*.local.sqlite3-journal
+*.local.db-wal
+*.local.db-shm
+*.local.sqlite-wal
+*.local.sqlite-shm
+*.local.sqlite3-wal
+*.local.sqlite3-shm
+
+# Local backups
+*.local.bak
+*.local.backup
+*.local.bak.*
+*.local.backup.*
 
 # Editor directories and files
 .vscode/*

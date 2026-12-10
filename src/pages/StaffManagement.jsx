@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAuth } from '../context/AuthContext';
+import { useAuth } from '../context/authContext';
 import {
   Users,
   UserPlus,
@@ -10,32 +10,43 @@ import {
   UserX,
   UserCheck,
   Trash2,
-  Phone,
-  KeyRound,
-  Lock,
   X,
   CheckCircle,
 } from 'lucide-react';
 
 export default function StaffManagement() {
   const { t } = useTranslation();
-  const { staffList, addStaff, toggleStaffStatus, deleteStaff, user } = useAuth();
+  const { staffList, addStaff, toggleStaffStatus, updateStaffRole, deleteStaff, user, isOwner } = useAuth();
   const [showAddModal, setShowAddModal] = useState(false);
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState('front_desk');
   const [error, setError] = useState(null);
+  const [actionError, setActionError] = useState(null);
   const [successMsg, setSuccessMsg] = useState(null);
+
+  if (!isOwner) {
+    return (
+      <div className="p-8 max-w-lg mx-auto text-center">
+        <div className="bg-gym-card border border-rose-500/50 rounded-2xl p-8 shadow-xl">
+          <ShieldAlert size={32} className="text-rose-500 mx-auto mb-3" />
+          <h2 className="text-lg font-black text-gym-text mb-1">Owner Authorization Required</h2>
+          <p className="text-xs text-gym-muted">Only the Gym Owner can view or manage staff accounts.</p>
+        </div>
+      </div>
+    );
+  }
 
   function handleAddWorker(e) {
     e.preventDefault();
     setError(null);
+    setActionError(null);
     setSuccessMsg(null);
 
     try {
       addStaff({ name, phone, password, role });
-      setSuccessMsg(`New worker "${name}" added successfully.`);
+      setSuccessMsg(`New worker "${name.trim()}" added successfully.`);
       setName('');
       setPhone('');
       setPassword('');
@@ -47,24 +58,51 @@ export default function StaffManagement() {
   }
 
   function handleFireWorker(worker) {
+    setActionError(null);
+    setSuccessMsg(null);
     const isDeactivating = worker.status === 'active';
     const confirmMessage = isDeactivating
       ? `Are you sure you want to fire/deactivate ${worker.name}? They will immediately lose login access.`
       : `Reactivate access for ${worker.name}?`;
 
     if (window.confirm(confirmMessage)) {
-      toggleStaffStatus(worker.id);
+      try {
+        toggleStaffStatus(worker.id);
+        setSuccessMsg(`${worker.name} has been ${isDeactivating ? 'deactivated' : 'reactivated'}.`);
+      } catch (err) {
+        setActionError(err.message);
+      }
+    }
+  }
+
+  function handleRoleChange(worker, nextRole) {
+    setActionError(null);
+    setSuccessMsg(null);
+    if (nextRole === worker.role) return;
+    try {
+      updateStaffRole(worker.id, nextRole);
+      setSuccessMsg(`Updated role for ${worker.name} to ${nextRole === 'admin' ? 'Owner' : 'Front Desk'}.`);
+    } catch (err) {
+      setActionError(err.message);
     }
   }
 
   function handleDeleteWorker(worker) {
+    setActionError(null);
+    setSuccessMsg(null);
     if (window.confirm(`Permanently remove ${worker.name} from the staff records?`)) {
-      deleteStaff(worker.id);
+      try {
+        deleteStaff(worker.id);
+        setSuccessMsg(`${worker.name} was permanently removed from staff records.`);
+      } catch (err) {
+        setActionError(err.message);
+      }
     }
   }
 
   const activeStaff = staffList.filter((s) => s.status === 'active');
   const deactivatedStaff = staffList.filter((s) => s.status === 'deactivated');
+  const activeOwnersCount = staffList.filter((s) => s.role === 'admin' && s.status === 'active').length;
 
   return (
     <div className="p-4 md:p-8 max-w-7xl mx-auto">
@@ -95,6 +133,13 @@ export default function StaffManagement() {
           <span>{t('staff.addStaff')}</span>
         </button>
       </div>
+
+      {actionError && (
+        <div className="bg-rose-500/15 border border-rose-500/50 text-rose-800 dark:text-rose-200 rounded-xl p-3 mb-6 text-xs font-bold flex items-center gap-2">
+          <ShieldAlert size={16} className="shrink-0 text-rose-500" />
+          <span>{actionError}</span>
+        </div>
+      )}
 
       {successMsg && (
         <div className="bg-emerald-500/15 border border-emerald-500/50 text-emerald-800 dark:text-emerald-300 rounded-xl p-3 mb-6 text-xs font-bold flex items-center gap-2">
@@ -172,7 +217,8 @@ export default function StaffManagement() {
             <tbody className="divide-y divide-gym-border">
               {staffList.map((worker) => {
                 const isCurrentUser = user?.id === worker.id;
-                const isOwnerAccount = worker.role === 'admin';
+                const isLastActiveOwner =
+                  worker.role === 'admin' && worker.status === 'active' && activeOwnersCount <= 1;
 
                 return (
                   <tr key={worker.id} className="hover:bg-gym-surface/60 transition-colors">
@@ -242,8 +288,19 @@ export default function StaffManagement() {
 
                     {/* Action Buttons */}
                     <td className="py-3 px-4 text-right">
-                      {!isOwnerAccount ? (
+                      {!isLastActiveOwner ? (
                         <div className="inline-flex items-center gap-1.5">
+                          {/* Role Switcher */}
+                          <select
+                            aria-label={`Change role for ${worker.name}`}
+                            value={worker.role}
+                            onChange={(e) => handleRoleChange(worker, e.target.value)}
+                            className="px-2 py-1 rounded-lg bg-gym-surface border border-gym-border text-[11px] font-bold text-gym-text focus:outline-none focus:ring-2 focus:ring-amber-500"
+                          >
+                            <option value="front_desk">{t('staff.receptionist')}</option>
+                            <option value="admin">{t('staff.admin')}</option>
+                          </select>
+
                           {/* Fire / Reactivate Button */}
                           <button
                             onClick={() => handleFireWorker(worker)}
@@ -267,7 +324,7 @@ export default function StaffManagement() {
                           </button>
                         </div>
                       ) : (
-                        <span className="text-[10px] text-gym-dim font-bold uppercase">Owner Protected</span>
+                        <span className="text-[10px] text-gym-dim font-bold uppercase">Last Active Owner</span>
                       )}
                     </td>
                   </tr>

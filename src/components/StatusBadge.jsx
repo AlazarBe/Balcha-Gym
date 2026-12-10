@@ -1,6 +1,5 @@
-import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { CheckCircle2, AlertTriangle, XCircle, Snowflake } from 'lucide-react';
+import { CheckCircle2, AlertTriangle, XCircle, Snowflake, Archive } from 'lucide-react';
 
 const STATUS_CONFIG = {
   active: {
@@ -31,6 +30,13 @@ const STATUS_CONFIG = {
     dotClass: 'bg-cyan-400 shadow-[0_0_8px_#22d3ee]',
     icon: Snowflake,
   },
+  archived: {
+    key: 'common.archived',
+    defaultLabel: 'Archived',
+    containerClass: 'bg-slate-800/70 border-slate-500/50 text-slate-300 shadow-[0_0_12px_rgba(100,116,139,0.15)]',
+    dotClass: 'bg-slate-400',
+    icon: Archive,
+  },
 };
 
 export default function StatusBadge({ status, showIcon = true, size = 'md' }) {
@@ -44,8 +50,8 @@ export default function StatusBadge({ status, showIcon = true, size = 'md' }) {
   const sizeClasses = isSmall
     ? 'px-2 py-0.5 text-[11px] gap-1'
     : isLarge
-    ? 'px-3.5 py-1.5 text-sm gap-2'
-    : 'px-2.5 py-1 text-xs gap-1.5';
+      ? 'px-3.5 py-1.5 text-sm gap-2'
+      : 'px-2.5 py-1 text-xs gap-1.5';
 
   const dotSizeClass = isSmall ? 'w-1.5 h-1.5' : isLarge ? 'w-2 h-2' : 'w-2 h-2';
   const iconSize = isSmall ? 12 : isLarge ? 16 : 13;

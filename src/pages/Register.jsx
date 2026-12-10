@@ -1,7 +1,13 @@
-import React, { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { createMember } from '../api/client';
-import { PLAN_PRICES, calculateNewExpiry } from '../utils/calculateNewExpiry';
+import {
+  PLAN_PRICES,
+  getPaymentBounds,
+  calculateRegistrationSummary,
+} from '../utils/calculateNewExpiry';
+import { toLocalDateKey } from '../utils/dateUtils';
+import { requireValidEthiopianPhone } from '../utils/phoneUtils';
 import MemberCard from '../components/MemberCard';
 import { format } from 'date-fns';
 import {
@@ -13,20 +19,22 @@ import {
   CheckCircle,
 } from 'lucide-react';
 
-const initialForm = {
-  fullName: '',
-  phone: '',
-  plan: 'monthly',
-  joinDate: new Date().toISOString().slice(0, 10),
-  amount: 800,
-  method: 'cash',
-  emergencyContact: '',
-  address: '',
-};
+function getInitialForm() {
+  return {
+    fullName: '',
+    phone: '',
+    plan: 'monthly',
+    joinDate: toLocalDateKey(),
+    amount: PLAN_PRICES.monthly,
+    method: 'cash',
+    emergencyContact: '',
+    address: '',
+  };
+}
 
 export default function Register() {
   const { t } = useTranslation();
-  const [form, setForm] = useState(initialForm);
+  const [form, setForm] = useState(getInitialForm);
   const [photoPreview, setPhotoPreview] = useState(null);
   const [isCameraActive, setIsCameraActive] = useState(false);
   const [createdMember, setCreatedMember] = useState(null);
@@ -101,20 +109,20 @@ export default function Register() {
     };
   }, []);
 
-  let previewExpiryDate = null;
-  try {
-    if (form.joinDate && form.amount) {
-      const joinObj = new Date(form.joinDate);
-      previewExpiryDate = calculateNewExpiry({
+  let previewSummary = null;
+  let previewValidationError = null;
+  if (form.joinDate) {
+    try {
+      previewSummary = calculateRegistrationSummary({
         plan: form.plan,
-        oldExpiryDate: joinObj,
-        amount: Number(form.amount),
-        today: joinObj,
+        joinDate: form.joinDate,
+        amount: form.amount,
       });
+    } catch (err) {
+      previewValidationError = err.message;
     }
-  } catch (e) {
-    previewExpiryDate = null;
   }
+  const previewExpiryDate = previewSummary?.expiryDate || null;
 
   async function handleSubmit(e) {
     e.preventDefault();
@@ -122,13 +130,20 @@ export default function Register() {
     setSubmitting(true);
 
     try {
+      const normalizedPhone = requireValidEthiopianPhone(form.phone);
+      const regSummary = calculateRegistrationSummary({
+        plan: form.plan,
+        joinDate: form.joinDate,
+        amount: form.amount,
+      });
+
       const newMember = await createMember({
         fullName: form.fullName.trim(),
-        phone: form.phone.trim(),
+        phone: normalizedPhone,
         photoUrl: photoPreview,
         plan: form.plan,
-        joinDate: new Date(form.joinDate),
-        amount: Number(form.amount),
+        joinDate: form.joinDate,
+        amount: regSummary.amount,
         method: form.method,
         address: form.address,
         emergencyContact: form.emergencyContact,
@@ -166,7 +181,7 @@ export default function Register() {
             <button
               onClick={() => {
                 setCreatedMember(null);
-                setForm(initialForm);
+                setForm(getInitialForm());
                 setPhotoPreview(null);
               }}
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-rose-600 hover:from-amber-600 hover:to-rose-700 text-white text-xs md:text-sm font-black shadow-md transition-all focus:outline-none focus:ring-2 focus:ring-amber-500"
@@ -187,7 +202,8 @@ export default function Register() {
   }
 
   const isYearly = form.plan === 'yearly';
-  const balanceDue = isYearly ? Math.max(0, PLAN_PRICES.yearly - Number(form.amount || 0)) : 0;
+  const paymentBounds = getPaymentBounds({ plan: form.plan });
+  const balanceDue = previewSummary ? previewSummary.balanceDue : 0;
 
   return (
     <div className="p-4 md:p-8 max-w-4xl mx-auto">
@@ -402,7 +418,9 @@ export default function Register() {
             <input
               type="number"
               name="amount"
-              min={isYearly ? 500 : PLAN_PRICES[form.plan]}
+              min={paymentBounds.min}
+              max={paymentBounds.max}
+              step="any"
               value={form.amount}
               onChange={handleChange}
               required
@@ -435,7 +453,13 @@ export default function Register() {
               </strong>
             </div>
 
-            {isYearly && balanceDue > 0 && (
+            {previewValidationError && (
+              <div className="text-rose-600 dark:text-rose-400 text-[11px] pt-2 border-t border-gym-border mt-2 font-semibold">
+                {previewValidationError}
+              </div>
+            )}
+
+            {!previewValidationError && isYearly && balanceDue > 0 && (
               <div className="text-amber-700 dark:text-amber-400 text-[11px] pt-2 border-t border-gym-border mt-2 font-medium">
                 ⚠️ Partial payment: Remaining balance of <strong>{balanceDue} ETB</strong>. Access is prorated to covered days.
               </div>

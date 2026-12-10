@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from 'react';
-import { useTranslation } from 'react-i18next';
+import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { getFinancialSummary, getAllPayments } from '../api/client';
+import { useAuth } from '../context/authContext';
 import { exportPaymentsToCsv } from '../utils/exportCsv';
+import { parseLocalDate, tryToLocalDateKey } from '../utils/dateUtils';
 import { format } from 'date-fns';
 import {
   DollarSign,
@@ -14,34 +16,40 @@ import {
   TrendingUp,
   Receipt,
   AlertTriangle,
+  Archive,
+  History,
+  ClipboardCheck,
+  ArrowUpRight,
 } from 'lucide-react';
 
 export default function FinancialSummaryModal({ onClose }) {
-  const { t } = useTranslation();
+  const { user } = useAuth();
   const [financials, setFinancials] = useState(null);
   const [payments, setPayments] = useState([]);
   const [loading, setLoading] = useState(true);
 
-  async function loadData() {
-    setLoading(true);
-    try {
-      const [fin, payList] = await Promise.all([getFinancialSummary(), getAllPayments()]);
-      setFinancials(fin);
-      setPayments(payList);
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoading(false);
-    }
-  }
-
   useEffect(() => {
-    loadData();
+    let active = true;
+    Promise.all([getFinancialSummary(), getAllPayments()])
+      .then(([fin, payList]) => {
+        if (!active) return;
+        setFinancials(fin);
+        setPayments(payList);
+      })
+      .catch((err) => {
+        if (active) console.error(err);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   function handleExportCsv() {
     if (payments.length > 0) {
-      exportPaymentsToCsv(payments);
+      exportPaymentsToCsv(payments, user);
     }
   }
 
@@ -125,20 +133,116 @@ export default function FinancialSummaryModal({ onClose }) {
                 </div>
               </div>
 
-              {/* Pending Receivables */}
+              {/* Active Pending Receivables */}
               <div className="bg-gym-surface rounded-xl p-4 border border-gym-border">
                 <div className="flex items-center justify-between text-gym-muted mb-1">
-                  <span className="text-[10px] font-black uppercase tracking-wider">Pending Receivables</span>
+                  <span className="text-[10px] font-black uppercase tracking-wider">Active Pending Receivables</span>
                   <AlertTriangle size={16} className="text-rose-500" />
                 </div>
                 <div className="text-2xl font-black text-rose-600 dark:text-rose-400 font-mono">
-                  {financials.totalBalanceDue.toLocaleString()} <span className="text-xs font-sans">ETB</span>
+                  {financials.activeBalanceDue.toLocaleString()} <span className="text-xs font-sans">ETB</span>
                 </div>
                 <div className="text-[10px] text-gym-dim mt-0.5">
-                  Yearly partial installments due
+                  Current-cycle yearly balances (non-archived)
                 </div>
               </div>
             </div>
+
+            {/* Separate Archived Receivables, Historical Unpaid Debt & Review Summary */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {/* Archived Receivables */}
+              <div className="bg-gym-surface rounded-xl p-4 border border-gym-border">
+                <div className="flex items-center justify-between text-gym-muted mb-1">
+                  <span className="text-[10px] font-black uppercase tracking-wider">Archived Receivables</span>
+                  <Archive size={16} className="text-slate-400" />
+                </div>
+                <div className="text-xl font-black text-gym-text font-mono">
+                  {financials.archivedBalanceDue.toLocaleString()} <span className="text-xs font-sans text-gym-muted">ETB</span>
+                </div>
+                <div className="text-[10px] text-gym-dim mt-0.5">
+                  Preserved separately from active receivables
+                </div>
+              </div>
+
+              {/* Historical Unpaid Debt */}
+              <div className="bg-gym-surface rounded-xl p-4 border border-gym-border">
+                <div className="flex items-center justify-between text-gym-muted mb-1">
+                  <span className="text-[10px] font-black uppercase tracking-wider">Historical Unpaid Debt</span>
+                  <History size={16} className="text-amber-500" />
+                </div>
+                <div className="text-xl font-black text-amber-600 dark:text-amber-400 font-mono">
+                  {financials.historicalUnpaidDebt.toLocaleString()} <span className="text-xs font-sans">ETB</span>
+                </div>
+                <div className="text-[10px] text-gym-dim mt-0.5 font-mono">
+                  Active: {financials.activeHistoricalUnpaidDebt.toLocaleString()} • Archived: {financials.archivedHistoricalUnpaidDebt.toLocaleString()} ETB
+                </div>
+              </div>
+
+              {/* Accounts Requiring Review */}
+              <div className="bg-gym-surface rounded-xl p-4 border border-gym-border">
+                <div className="flex items-center justify-between text-gym-muted mb-1">
+                  <span className="text-[10px] font-black uppercase tracking-wider">Accounts Requiring Review</span>
+                  <ClipboardCheck size={16} className={financials.manualReviewMembers.length > 0 ? 'text-amber-500' : 'text-emerald-500'} />
+                </div>
+                <div className={`text-xl font-black font-mono ${financials.manualReviewMembers.length > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                  {financials.manualReviewMembers.length}
+                </div>
+                <div className="text-[10px] text-gym-dim mt-0.5">
+                  Legacy/uncertain balance flags
+                </div>
+              </div>
+            </div>
+
+            {financials.invalidDatePaymentsCount > 0 && (
+              <div className="bg-amber-500/10 border border-amber-500/40 text-amber-800 dark:text-amber-200 rounded-xl p-3 text-xs font-semibold flex items-center gap-2">
+                <AlertTriangle size={15} className="text-amber-500 shrink-0" />
+                <span>
+                  {financials.invalidDatePaymentsCount} historical payment record(s) with missing or invalid dates were excluded from Today&apos;s Revenue without modifying stored records.
+                </span>
+              </div>
+            )}
+
+            {/* Accounts Requiring Financial Review List */}
+            {financials.manualReviewMembers.length > 0 && (
+              <div className="bg-amber-500/10 rounded-xl p-4 border border-amber-500/40">
+                <div className="text-xs font-black uppercase tracking-wider text-amber-800 dark:text-amber-300 mb-2.5 flex items-center gap-1.5">
+                  <ClipboardCheck size={14} className="text-amber-500" />
+                  <span>Accounts Requiring Financial Review ({financials.manualReviewMembers.length})</span>
+                </div>
+                <div className="space-y-2">
+                  {financials.manualReviewMembers.map((m) => (
+                    <div
+                      key={m._id}
+                      className="bg-gym-card rounded-xl p-3 border border-gym-border flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-extrabold text-gym-text">{m.fullName}</span>
+                          <span className="font-mono font-bold text-amber-600 dark:text-amber-400">{m.memberId}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-gym-surface border border-gym-border text-[10px] uppercase font-bold text-gym-muted">
+                            {m.plan}
+                          </span>
+                          {m.isArchived && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-500/20 border border-slate-500/40 text-[10px] uppercase font-bold text-gym-muted">
+                              Archived
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-gym-muted mt-1">{m.reason}</p>
+                      </div>
+                      <Link
+                        to={`/members/${m._id}`}
+                        onClick={onClose}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-gym-surface hover:bg-gym-hover border border-gym-border text-[11px] font-bold text-gym-text shrink-0 self-start sm:self-center"
+                      >
+                        <span>Inspect Account</span>
+                        <ArrowUpRight size={12} />
+                      </Link>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Payment Method Channels Breakdown */}
             <div className="bg-gym-surface rounded-xl p-4 border border-gym-border">
@@ -233,7 +337,9 @@ export default function FinancialSummaryModal({ onClose }) {
                     {payments.map((p) => (
                       <tr key={p._id} className="hover:bg-gym-card/60 transition-colors">
                         <td className="py-2.5 px-3 font-mono text-[11px] text-gym-muted">
-                          {format(new Date(p.createdAt), 'MMM d, yyyy')}
+                          {tryToLocalDateKey(p.createdAt)
+                            ? format(parseLocalDate(p.createdAt), 'MMM d, yyyy')
+                            : 'Invalid / Missing Date'}
                         </td>
                         <td className="py-2.5 px-3 font-bold text-gym-text">
                           {p.memberName}

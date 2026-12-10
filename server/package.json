@@ -1,0 +1,30 @@
+{
+  "name": "balcha-gym-backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch src/server.js",
+    "start": "node src/server.js",
+    "test": "node --test --test-concurrency=1 tests/**/*.test.js",
+    "test:watch": "node --test --watch --test-concurrency=1 tests/**/*.test.js",
+    "lint": "eslint src tests",
+    "bootstrap:owner": "node src/cli/bootstrap-owner.js"
+  },
+  "dependencies": {
+    "argon2": "^0.45.2",
+    "cors": "^2.8.5",
+    "dotenv": "^17.2.3",
+    "express": "^5.1.0",
+    "helmet": "^8.1.0",
+    "mongoose": "^9.13.3",
+    "pino": "^10.1.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.0.1",
+    "globals": "^16.5.0",
+    "mongodb-memory-server": "^12.0.0",
+    "supertest": "^7.1.4"
+  }
+}

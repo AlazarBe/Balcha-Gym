@@ -1,52 +1,101 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getAttendanceByDate, checkOutAttendance } from '../api/client';
+import { useAuth } from '../context/authContext';
 import { exportAttendanceToCsv } from '../utils/exportCsv';
+import { toLocalDateKey } from '../utils/dateUtils';
+import { subscribeToStorageKeys } from '../utils/storageSync';
 import { format } from 'date-fns';
 import {
-  CalendarCheck,
   Clock,
   UserCheck,
   LogOut,
   Search,
   RefreshCw,
   Download,
+  ShieldAlert,
+  CheckCircle2,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 
 function todayStr() {
-  return new Date().toISOString().slice(0, 10);
+  return toLocalDateKey();
+}
+
+function getDefaultHistoricalCheckoutTime(checkIn) {
+  if (!checkIn) return '20:00';
+  const d = new Date(checkIn);
+  if (Number.isNaN(d.getTime())) return '20:00';
+  const plusOne = new Date(d.getTime() + 60 * 60 * 1000);
+  if (toLocalDateKey(plusOne) !== toLocalDateKey(d)) {
+    return '23:59';
+  }
+  return format(plusOne, 'HH:mm');
 }
 
 export default function Attendance() {
   const { t } = useTranslation();
+  const { user } = useAuth();
   const [date, setDate] = useState(todayStr());
   const [records, setRecords] = useState([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
-
-  async function loadAttendance() {
-    setLoading(true);
-    try {
-      const data = await getAttendanceByDate(date);
-      setRecords(data);
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setLoading(false);
-    }
-  }
+  const [actionError, setActionError] = useState(null);
+  const [actionSuccess, setActionSuccess] = useState(null);
+  const [historicalCheckoutTarget, setHistoricalCheckoutTarget] = useState(null);
+  const [historicalCheckoutTime, setHistoricalCheckoutTime] = useState('20:00');
+  const [reloadNonce, setReloadNonce] = useState(0);
 
   useEffect(() => {
-    loadAttendance();
-  }, [date]);
+    let active = true;
+    getAttendanceByDate(date)
+      .then((data) => {
+        if (!active) return;
+        setRecords(data);
+      })
+      .catch((err) => {
+        if (active) console.error(err);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [date, reloadNonce]);
 
-  async function handleCheckOut(recordId) {
+  useEffect(() => {
+    return subscribeToStorageKeys(['balcha_gym_attendance', 'balcha_gym_members'], () => {
+      setReloadNonce((n) => n + 1);
+    });
+  }, []);
+
+  function handleDateChange(nextDate) {
+    setLoading(true);
+    setHistoricalCheckoutTarget(null);
+    setActionError(null);
+    setActionSuccess(null);
+    setDate(nextDate);
+  }
+
+  async function handleCheckOut(record, explicitTime) {
+    setActionError(null);
+    setActionSuccess(null);
+    const isHistorical = record.date !== todayStr();
+
+    if (isHistorical && !explicitTime) {
+      setHistoricalCheckoutTarget(record._id);
+      setHistoricalCheckoutTime(getDefaultHistoricalCheckoutTime(record.checkIn));
+      return;
+    }
+
     try {
-      await checkOutAttendance(recordId);
-      await loadAttendance();
+      await checkOutAttendance(record._id, explicitTime, user);
+      setHistoricalCheckoutTarget(null);
+      setActionSuccess(`Checked out ${record.memberName} (${record.memberIdLabel}).`);
+      setReloadNonce((n) => n + 1);
     } catch (err) {
-      alert(err.message);
+      setActionError(err.message);
     }
   }
 
@@ -82,16 +131,15 @@ export default function Attendance() {
           <input
             type="date"
             value={date}
-            onChange={(e) => setDate(e.target.value)}
+            onChange={(e) => handleDateChange(e.target.value)}
             className="bg-gym-card border border-gym-border focus:border-amber-500 focus:ring-2 focus:ring-amber-500/30 rounded-xl px-3 py-1.5 text-xs text-gym-text focus:outline-none transition-all font-mono font-medium shadow-sm"
           />
           <button
-            onClick={() => setDate(todayStr())}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all border focus:outline-none focus:ring-2 focus:ring-amber-500 shadow-sm ${
-              date === todayStr()
+            onClick={() => handleDateChange(todayStr())}
+            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all border focus:outline-none focus:ring-2 focus:ring-amber-500 shadow-sm ${date === todayStr()
                 ? 'bg-amber-500 text-slate-950 font-black border-amber-500'
                 : 'bg-gym-surface hover:bg-gym-hover text-gym-text border-gym-border'
-            }`}
+              }`}
           >
             {t('common.today')}
           </button>
@@ -107,6 +155,20 @@ export default function Attendance() {
           </button>
         </div>
       </div>
+
+      {/* Action Feedback Banners */}
+      {actionError && (
+        <div className="bg-rose-500/15 border border-rose-500 text-rose-800 dark:text-rose-200 rounded-xl p-3 mb-4 text-xs font-bold flex items-center gap-2">
+          <ShieldAlert size={16} className="text-rose-500 shrink-0" />
+          <span>{actionError}</span>
+        </div>
+      )}
+      {actionSuccess && (
+        <div className="bg-emerald-500/15 border border-emerald-500/50 text-emerald-800 dark:text-emerald-300 rounded-xl p-3 mb-4 text-xs font-bold flex items-center gap-2">
+          <CheckCircle2 size={16} className="shrink-0" />
+          <span>{actionSuccess}</span>
+        </div>
+      )}
 
       {/* Daily Metrics */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-6">
@@ -241,13 +303,36 @@ export default function Attendance() {
                     {/* Action */}
                     <td className="py-2.5 px-4 text-right">
                       {!r.checkOut ? (
-                        <button
-                          onClick={() => handleCheckOut(r._id)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gym-surface hover:bg-gym-hover border border-gym-border text-[11px] font-bold text-gym-text hover:text-white transition-all focus:outline-none focus:ring-2 focus:ring-amber-500 shadow-sm"
-                        >
-                          <LogOut size={12} className="text-rose-500" />
-                          <span>{t('common.checkOut')}</span>
-                        </button>
+                        historicalCheckoutTarget === r._id ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <input
+                              type="time"
+                              value={historicalCheckoutTime}
+                              onChange={(e) => setHistoricalCheckoutTime(e.target.value)}
+                              className="bg-gym-surface border border-gym-border rounded-lg px-2 py-1 text-[11px] font-mono text-gym-text"
+                            />
+                            <button
+                              onClick={() => handleCheckOut(r, historicalCheckoutTime)}
+                              className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold"
+                            >
+                              Save
+                            </button>
+                            <button
+                              onClick={() => setHistoricalCheckoutTarget(null)}
+                              className="px-2 py-1 rounded-lg bg-gym-surface hover:bg-gym-hover border border-gym-border text-[11px] font-bold text-gym-muted"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            onClick={() => handleCheckOut(r)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gym-surface hover:bg-gym-hover border border-gym-border text-[11px] font-bold text-gym-text hover:text-white transition-all focus:outline-none focus:ring-2 focus:ring-amber-500 shadow-sm"
+                          >
+                            <LogOut size={12} className="text-rose-500" />
+                            <span>{t('common.checkOut')}</span>
+                          </button>
+                        )
                       ) : (
                         <span className="text-[10px] text-gym-dim font-medium">{t('common.completed')}</span>
                       )}

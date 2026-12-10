@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { getLockers, assignLockerSlot, releaseLockerSlot, addLocker, deleteLocker, getMembers } from '../api/client';
+import { subscribeToStorageKeys } from '../utils/storageSync';
 import StatusBadge from '../components/StatusBadge';
 import {
   Grid,
@@ -9,18 +10,25 @@ import {
   Plus,
   Trash2,
   UserCheck,
-  UserX,
   X,
   CheckCircle,
-  AlertTriangle,
   RefreshCw,
-  ArrowUpRight,
   ShieldAlert,
   UserPlus,
   Key,
   Layers,
   Sparkles,
 } from 'lucide-react';
+
+function getLockerRenderKeys(lockerList) {
+  const occurrences = new Map();
+  return lockerList.map((locker) => {
+    const identity = `${locker?.id ?? 'missing'}:${locker?.number ?? 'missing'}`;
+    const occurrence = occurrences.get(identity) || 0;
+    occurrences.set(identity, occurrence + 1);
+    return `${identity}:${occurrence}`;
+  });
+}
 
 export default function Lockers() {
   const { t } = useTranslation();
@@ -36,24 +44,42 @@ export default function Lockers() {
   // Assign Modal state
   const [assignTarget, setAssignTarget] = useState(null); // { lockerNumber, slotIndex }
   const [memberSearch, setMemberSearch] = useState('');
+  const loadRequestRef = useRef(0);
+  const mountedRef = useRef(false);
 
-  async function loadData() {
-    setLoading(true);
+  const loadData = useCallback(async () => {
+    const requestId = ++loadRequestRef.current;
+    if (mountedRef.current) setLoading(true);
     try {
       const [lockerList, memberList] = await Promise.all([getLockers(), getMembers()]);
-      setLockers(lockerList);
-      setMembers(memberList);
+      if (mountedRef.current && requestId === loadRequestRef.current) {
+        setLockers(lockerList);
+        setMembers(memberList);
+      }
     } catch (err) {
-      console.error(err);
-      setErrorMsg(err.message);
+      if (mountedRef.current && requestId === loadRequestRef.current) {
+        console.error(err);
+        setErrorMsg(err.message);
+      }
     } finally {
-      setLoading(false);
+      if (mountedRef.current && requestId === loadRequestRef.current) {
+        setLoading(false);
+      }
     }
-  }
+  }, []);
 
   useEffect(() => {
-    loadData();
-  }, []);
+    mountedRef.current = true;
+    Promise.resolve().then(loadData);
+    const unsubscribe = subscribeToStorageKeys(['balcha_gym_lockers', 'balcha_gym_members'], () => {
+      loadData();
+    });
+    return () => {
+      mountedRef.current = false;
+      loadRequestRef.current += 1;
+      unsubscribe();
+    };
+  }, [loadData]);
 
   async function handleAddLocker() {
     setActionLoading(true);
@@ -138,9 +164,10 @@ export default function Lockers() {
 
   // Calculate totals
   const totalLockers = lockers.length;
-  const totalSlots = totalLockers * 4;
-  const totalOccupied = lockers.reduce((sum, l) => sum + l.occupiedCount, 0);
-  const totalAvailable = totalSlots - totalOccupied;
+  const validLockers = lockers.filter((locker) => !locker.hasMalformedSlots);
+  const totalSlots = validLockers.reduce((sum, locker) => sum + locker.capacity, 0);
+  const totalOccupied = validLockers.reduce((sum, locker) => sum + locker.occupiedCount, 0);
+  const totalAvailable = Math.max(0, totalSlots - totalOccupied);
   const fullLockersCount = lockers.filter((l) => l.isFull).length;
   const emptyLockersCount = lockers.filter((l) => l.isEmpty).length;
 
@@ -149,8 +176,9 @@ export default function Lockers() {
     lockers.flatMap((l) => l.slots.filter(Boolean).map((s) => s._id || s.memberId))
   );
 
-  // Filter unassigned members for the assignment modal
+  // Filter unassigned non-archived members for the assignment modal
   const availableMembersForAssignment = members.filter((m) => {
+    if (m.isArchived) return false;
     const isAssigned = assignedMemberIds.has(m._id) || assignedMemberIds.has(m.memberId);
     if (isAssigned) return false;
     if (!memberSearch.trim()) return true;
@@ -186,6 +214,7 @@ export default function Lockers() {
       );
     });
   });
+  const lockerRenderKeys = getLockerRenderKeys(filteredLockers);
 
   return (
     <div className="p-4 md:p-8 max-w-7xl mx-auto">
@@ -345,44 +374,41 @@ export default function Lockers() {
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-          {filteredLockers.map((locker) => {
-            const fillPercent = (locker.occupiedCount / locker.capacity) * 100;
+          {filteredLockers.map((locker, index) => {
             const isFull = locker.isFull;
             const isEmpty = locker.isEmpty;
+            const isMalformed = locker.hasMalformedSlots;
 
             return (
               <div
-                key={locker.id}
-                className={`bg-gym-card rounded-2xl border transition-all shadow-sm flex flex-col justify-between overflow-hidden relative ${
-                  isFull
+                key={lockerRenderKeys[index]}
+                className={`bg-gym-card rounded-2xl border transition-all shadow-sm flex flex-col justify-between overflow-hidden relative ${isFull
                     ? 'border-rose-500/40 hover:border-rose-500/70'
                     : isEmpty
-                    ? 'border-gym-border hover:border-emerald-500/40'
-                    : 'border-cyan-500/40 hover:border-cyan-500/70'
-                }`}
+                      ? 'border-gym-border hover:border-emerald-500/40'
+                      : 'border-cyan-500/40 hover:border-cyan-500/70'
+                  }`}
               >
                 {/* Top Accent Stripe based on capacity */}
                 <div
-                  className={`h-1.5 w-full ${
-                    isFull
+                  className={`h-1.5 w-full ${isFull
                       ? 'bg-rose-500'
                       : isEmpty
-                      ? 'bg-gym-border'
-                      : 'bg-gradient-to-r from-emerald-500 to-cyan-500'
-                  }`}
+                        ? 'bg-gym-border'
+                        : 'bg-gradient-to-r from-emerald-500 to-cyan-500'
+                    }`}
                 />
 
                 {/* Locker Card Header */}
                 <div className="p-3.5 pb-2 border-b border-gym-border/80 flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <div
-                      className={`w-8 h-8 rounded-xl flex items-center justify-center font-mono font-black text-xs shadow-sm ${
-                        isFull
+                      className={`w-8 h-8 rounded-xl flex items-center justify-center font-mono font-black text-xs shadow-sm ${isFull
                           ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/30'
                           : isEmpty
-                          ? 'bg-gym-surface text-gym-muted border border-gym-border'
-                          : 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 border border-cyan-500/30'
-                      }`}
+                            ? 'bg-gym-surface text-gym-muted border border-gym-border'
+                            : 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 border border-cyan-500/30'
+                        }`}
                     >
                       #{String(locker.number).padStart(2, '0')}
                     </div>
@@ -392,7 +418,9 @@ export default function Lockers() {
                         <span>Locker #{locker.number}</span>
                       </div>
                       <div className="text-[10px] text-gym-dim font-mono">
-                        {locker.occupiedCount} of {locker.capacity} Slots Filled
+                        {isMalformed
+                          ? <span role="alert" className="font-bold text-amber-600 dark:text-amber-400">Malformed slot data — occupancy unavailable</span>
+                          : `${locker.occupiedCount} of ${locker.capacity} Slots Filled`}
                       </div>
                     </div>
                   </div>
@@ -400,15 +428,16 @@ export default function Lockers() {
                   <div className="flex items-center gap-1.5">
                     {/* Capacity Badge */}
                     <span
-                      className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-full border ${
-                        isFull
+                      className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-full border ${isMalformed
+                          ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300'
+                          : isFull
                           ? 'bg-rose-500/20 border-rose-500/40 text-rose-700 dark:text-rose-300'
                           : isEmpty
-                          ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-                          : 'bg-cyan-500/15 border-cyan-500/30 text-cyan-700 dark:text-cyan-300'
-                      }`}
+                            ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-cyan-500/15 border-cyan-500/30 text-cyan-700 dark:text-cyan-300'
+                        }`}
                     >
-                      {isFull ? 'FULL (4/4)' : isEmpty ? 'EMPTY (0/4)' : `${locker.occupiedCount}/4`}
+                      {isMalformed ? 'MALFORMED' : isFull ? 'FULL (4/4)' : isEmpty ? 'EMPTY (0/4)' : `${locker.occupiedCount}/4`}
                     </span>
 
                     {/* Delete empty locker option */}
@@ -430,6 +459,36 @@ export default function Lockers() {
                     const slotNum = slotIdx + 1;
 
                     if (slotMember) {
+                      if (slotMember.isDangling) {
+                        return (
+                          <div
+                            key={slotIdx}
+                            className="bg-amber-500/10 rounded-xl p-2.5 border border-amber-500/40 flex items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="w-5 h-5 rounded-md bg-amber-500/20 text-amber-600 dark:text-amber-400 font-mono font-bold text-[10px] flex items-center justify-center shrink-0">
+                                S{slotNum}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="font-bold text-amber-800 dark:text-amber-300 text-[11px] truncate">
+                                  Dangling Ref ({slotMember.memberId})
+                                </div>
+                                <div className="text-[9px] text-amber-700/80 dark:text-amber-400/80">
+                                  Missing member record — release to free slot
+                                </div>
+                              </div>
+                            </div>
+                            <button
+                              onClick={() => handleReleaseSlot(locker.number, slotIdx, slotMember.fullName)}
+                              className="p-1 rounded-lg text-amber-700 dark:text-amber-300 hover:text-rose-500 hover:bg-rose-500/10 transition-all shrink-0"
+                              title="Release dangling reference slot"
+                            >
+                              <X size={14} />
+                            </button>
+                          </div>
+                        );
+                      }
+
                       // Occupied Member Slot
                       return (
                         <div
@@ -626,11 +685,10 @@ function FilterTab({ label, count, active, activeClass = 'bg-amber-500/15 border
   return (
     <button
       onClick={onClick}
-      className={`px-3 py-1 rounded-lg text-xs transition-all border font-medium focus:outline-none focus:ring-2 focus:ring-amber-500 flex items-center gap-1.5 ${
-        active
+      className={`px-3 py-1 rounded-lg text-xs transition-all border font-medium focus:outline-none focus:ring-2 focus:ring-amber-500 flex items-center gap-1.5 ${active
           ? `${activeClass} shadow-sm font-extrabold`
           : 'bg-gym-surface border-gym-border text-gym-muted hover:text-gym-text hover:bg-gym-hover'
-      }`}
+        }`}
     >
       <span>{label}</span>
       {count !== undefined && (
