@@ -23,6 +23,13 @@ function normalizeEthiopianPhone(value) {
   return digits;
 }
 
+function castJavaScriptNumber(value) {
+  if (typeof value !== 'number') {
+    throw new TypeError('Value must be a JavaScript number.');
+  }
+  return value;
+}
+
 const actorSnapshotSchema = new Schema({
   id: { type: String, required: true, trim: true, maxlength: 128 },
   name: { type: String, required: true, trim: true, maxlength: 120 },
@@ -138,6 +145,8 @@ const historicalDebtSchema = new Schema({
   note: { type: String, trim: true, maxlength: 500, default: null },
 }, { _id: false, strict: 'throw' });
 
+historicalDebtSchema.path('unpaidAmountCents').castFunction(castJavaScriptNumber);
+
 const memberSchema = new Schema({
   memberId: {
     type: String,
@@ -230,8 +239,12 @@ const memberSchema = new Schema({
 }, {
   timestamps: true,
   strict: 'throw',
-  versionKey: false,
+  versionKey: '__v',
+  optimisticConcurrency: true,
 });
+
+memberSchema.path('balanceDueCents').castFunction(castJavaScriptNumber);
+memberSchema.path('historicalUnpaidDebtCents').castFunction(castJavaScriptNumber);
 
 memberSchema.pre('validate', function normalizeMemberFields() {
   const normalizedPhone = normalizeEthiopianPhone(this.phone);

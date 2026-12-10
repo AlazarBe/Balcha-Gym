@@ -118,6 +118,58 @@ test('validates financial fields and review reasons', async () => {
   );
 });
 
+test('rejects cents strings before casting and persists numeric cents unchanged', async () => {
+  const debt = {
+    previousPlan: 'monthly',
+    unpaidAmountCents: 25_000,
+    previousExpiryDate: '2026-05-31',
+    recordedAt: new Date('2026-06-01T00:00:00.000Z'),
+  };
+  const persisted = await Member.create(validMember({
+    balanceDueCents: 10_000,
+    historicalUnpaidDebtCents: 25_000,
+    historicalUnpaidDebts: [debt],
+  }));
+  const loaded = await Member.findById(persisted._id);
+
+  assert.equal(loaded.balanceDueCents, 10_000);
+  assert.equal(loaded.historicalUnpaidDebtCents, 25_000);
+  assert.equal(loaded.historicalUnpaidDebts[0].unpaidAmountCents, 25_000);
+  assert.equal(typeof loaded.balanceDueCents, 'number');
+  assert.equal(typeof loaded.historicalUnpaidDebtCents, 'number');
+  assert.equal(typeof loaded.historicalUnpaidDebts[0].unpaidAmountCents, 'number');
+
+  const stringCases = [
+    { balanceDueCents: '100' },
+    { balanceDueCents: '0' },
+    { historicalUnpaidDebtCents: '100' },
+    { historicalUnpaidDebtCents: '0' },
+    { historicalUnpaidDebtCents: 100, historicalUnpaidDebts: [{ ...debt, unpaidAmountCents: '100' }] },
+    { historicalUnpaidDebts: [{ ...debt, unpaidAmountCents: '0' }] },
+  ];
+
+  for (const [index, overrides] of stringCases.entries()) {
+    const member = new Member(validMember({
+      memberId: `GYM-${9000 + index}`,
+      phone: `09${String(22222220 + index).slice(-8)}`,
+      normalizedPhone: `09${String(22222220 + index).slice(-8)}`,
+      ...overrides,
+    }));
+    await assert.rejects(member.validate(), /Cast to Number failed/i);
+    await assert.rejects(
+      Member.create(validMember({
+        memberId: `GYM-${9010 + index}`,
+        phone: `09${String(22222230 + index).slice(-8)}`,
+        normalizedPhone: `09${String(22222230 + index).slice(-8)}`,
+        ...overrides,
+      })),
+      /Cast to Number failed/i,
+    );
+  }
+
+  assert.equal(await Member.countDocuments({}), 1);
+});
+
 test('requires financial review for inconsistent historical debt without rewriting amounts', async () => {
   const debt = {
     previousPlan: 'monthly',

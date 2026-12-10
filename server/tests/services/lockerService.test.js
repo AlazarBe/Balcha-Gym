@@ -1,0 +1,987 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import mongoose from 'mongoose';
+import { MongoMemoryReplSet } from 'mongodb-memory-server';
+import {
+  Locker,
+  LockerAssignmentEvent,
+  Member,
+  Payment,
+  Session,
+  Staff,
+} from '../../src/models/index.js';
+import {
+  archiveMember,
+  assignMemberToLocker,
+  createLocker,
+  LockerServiceError,
+  releaseLockerSlot,
+  reassignMemberLocker,
+} from '../../src/services/lockerService.js';
+import { createOpaqueToken, hashOpaqueToken } from '../../src/utils/opaqueToken.js';
+
+let replicaSet;
+let nextStaff = 1;
+let nextMember = 1;
+let nextLocker = 100;
+
+const models = [Staff, Member, Locker, LockerAssignmentEvent, Payment, Session];
+
+test.before(async () => {
+  replicaSet = await MongoMemoryReplSet.create({
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  });
+  await mongoose.connect(replicaSet.getUri(), { dbName: 'locker_service_tests' });
+  await Promise.all(models.map((model) => model.init()));
+});
+
+test.after(async () => {
+  await mongoose.disconnect();
+  await replicaSet?.stop();
+});
+
+test.beforeEach(async () => {
+  nextStaff = 1;
+  nextMember = 1;
+  nextLocker = 100;
+  await Promise.all(models.map((model) => model.collection.deleteMany({})));
+});
+
+async function createStaff(role = 'owner', status = 'active') {
+  const suffix = String(nextStaff).padStart(7, '0');
+  nextStaff += 1;
+  const staff = await Staff.create({
+    name: `Test ${role}`,
+    normalizedName: `test ${role} ${suffix}`,
+    phone: `091${suffix}`,
+    normalizedPhone: `091${suffix}`,
+    role,
+    status,
+    ...(status === 'pending' ? {} : { passwordHash: '$argon2id$v=19$service-test' }),
+  });
+  const { token, tokenHash } = createOpaqueToken();
+  const now = new Date();
+  const absoluteExpiresAt = new Date(now.getTime() + 12 * 60 * 60 * 1000);
+  await Session.create({
+    staffId: staff._id,
+    tokenHash,
+    authVersion: staff.authVersion,
+    createdAt: now,
+    lastActivityAt: now,
+    idleExpiresAt: new Date(now.getTime() + 8 * 60 * 60 * 1000),
+    absoluteExpiresAt,
+    cleanupAt: absoluteExpiresAt,
+  });
+  return { ...staff.toObject(), sessionToken: token };
+}
+
+async function createMember(overrides = {}) {
+  const suffix = String(nextMember).padStart(4, '0');
+  const phoneSuffix = String(nextMember).padStart(7, '0');
+  nextMember += 1;
+  return Member.create({
+    memberId: `GYM-${suffix}`,
+    fullName: `Member ${suffix}`,
+    phone: `092${phoneSuffix}`,
+    normalizedPhone: `092${phoneSuffix}`,
+    plan: 'monthly',
+    joinDate: '2026-01-01',
+    expiryDate: '2027-01-01',
+    balanceDueCents: 0,
+    ...overrides,
+  });
+}
+
+function nextLockerNumber() {
+  nextLocker += 1;
+  return nextLocker;
+}
+
+async function createLockerRecord(actor, number = nextLockerNumber()) {
+  return createLocker({ number, actorSessionToken: actor.sessionToken });
+}
+
+function rawSlots() {
+  return Array.from({ length: 4 }, (_, index) => ({
+    slotNumber: index + 1,
+    member: null,
+  }));
+}
+
+async function createPayment(member) {
+  return Payment.create({
+    member: member._id,
+    amountCents: 1000,
+    method: 'cash',
+    coversUntil: '2027-01-01',
+    isPartial: false,
+    balanceDueCents: 12_300,
+    isInstallment: false,
+    priorUnpaidPreservedCents: 0,
+    balanceTrackedOnMember: true,
+  });
+}
+
+test('creates four empty slots for authenticated Owners and Receptionists', async () => {
+  const owner = await createStaff('owner');
+  const receptionist = await createStaff('receptionist');
+
+  const locker = await createLockerRecord(owner);
+  const secondLocker = await createLockerRecord(receptionist);
+  const stored = await Locker.findById(locker._id).lean();
+
+  assert.equal(stored.capacity, 4);
+  assert.deepEqual(stored.slots, rawSlots());
+  assert.equal(secondLocker.number, locker.number + 1);
+});
+
+test('maps duplicate locker numbers to a domain conflict', async () => {
+  const owner = await createStaff();
+  const number = nextLockerNumber();
+  await createLockerRecord(owner, number);
+
+  await assert.rejects(
+    createLockerRecord(owner, number),
+    (error) => error instanceof LockerServiceError && error.code === 'LOCKER_NUMBER_CONFLICT',
+  );
+});
+
+test('requires session authentication and ignores caller-supplied Staff IDs', async () => {
+  const owner = await createStaff('owner');
+  const receptionist = await createStaff('receptionist');
+
+  await assert.rejects(
+    createLocker({
+      number: nextLockerNumber(),
+      actorStaffId: owner._id,
+    }),
+    (error) => error.code === 'SESSION_INVALID',
+  );
+  assert.equal(await Locker.countDocuments({}), 0);
+
+  const member = await createMember();
+  const locker = await createLockerRecord(receptionist);
+  await assignMemberToLocker({
+    lockerNumber: locker.number,
+    slotNumber: 1,
+    memberId: member._id,
+    actorStaffId: owner._id,
+    actorSessionToken: receptionist.sessionToken,
+  });
+
+  const [storedMember, storedLocker, events] = await Promise.all([
+    Member.findById(member._id).lean(),
+    Locker.findById(locker._id).lean(),
+    LockerAssignmentEvent.find({ member: member._id }).lean(),
+  ]);
+  assert.equal(storedMember.__v, 1);
+  assert.equal(storedLocker.slots[0].member.toString(), member._id.toString());
+  assert.equal(events.length, 1);
+  assert.equal(events[0].actorStaffId.toString(), receptionist._id.toString());
+  assert.notEqual(events[0].actorStaffId.toString(), owner._id.toString());
+});
+
+test('rejects invalid, expired, and revoked session tokens without mutations', async () => {
+  const invalidActor = await createStaff();
+  const expiredActor = await createStaff();
+  const revokedActor = await createStaff();
+  const member = await createMember();
+  const number = nextLockerNumber();
+  await Session.collection.updateOne(
+    { tokenHash: hashOpaqueToken(expiredActor.sessionToken) },
+    { $set: { idleExpiresAt: new Date(Date.now() - 1000) } },
+  );
+  await Session.collection.updateOne(
+    { tokenHash: hashOpaqueToken(revokedActor.sessionToken) },
+    {
+      $set: {
+        revokedAt: new Date(),
+        cleanupAt: new Date(Date.now() + 60 * 60 * 1000),
+      },
+    },
+  );
+
+  for (const actorSessionToken of [
+    'invalid-token',
+    expiredActor.sessionToken,
+    revokedActor.sessionToken,
+  ]) {
+    await assert.rejects(
+      createLocker({ number, actorSessionToken }),
+      (error) => error.code === 'SESSION_INVALID',
+    );
+  }
+
+  const [storedMember, sessions] = await Promise.all([
+    Member.findById(member._id).lean(),
+    Session.find({ staffId: { $in: [invalidActor._id, expiredActor._id, revokedActor._id] } }).lean(),
+  ]);
+  assert.equal(await Locker.countDocuments({}), 0);
+  assert.equal(storedMember.__v, 0);
+  assert.equal(await LockerAssignmentEvent.countDocuments({}), 0);
+  assert.equal(sessions.filter(({ authorizationFence }) => authorizationFence !== 0).length, 0);
+});
+
+test('assigns a Member, records the actor, and increments __v exactly once', async () => {
+  const receptionist = await createStaff('receptionist');
+  const impersonatedOwner = await createStaff('owner');
+  const member = await createMember();
+  const locker = await createLockerRecord(receptionist);
+
+  await assignMemberToLocker(
+    {
+      lockerNumber: locker.number,
+      slotNumber: 2,
+      memberId: member._id,
+      actorStaffId: impersonatedOwner._id,
+      actorSessionToken: receptionist.sessionToken,
+    },
+  );
+
+  const [storedMember, storedLocker, events] = await Promise.all([
+    Member.findById(member._id).lean(),
+    Locker.findById(locker._id).lean(),
+    LockerAssignmentEvent.find({ member: member._id }).lean(),
+  ]);
+  assert.equal(storedMember.__v, 1);
+  assert.equal(storedLocker.slots[1].member.toString(), member._id.toString());
+  assert.equal(events.length, 1);
+  assert.equal(events[0].action, 'assigned');
+  assert.equal(events[0].locker.toString(), locker._id.toString());
+  assert.equal(events[0].slotNumber, 2);
+  assert.equal(events[0].actorStaffId.toString(), receptionist._id.toString());
+  assert.notEqual(events[0].actorStaffId.toString(), impersonatedOwner._id.toString());
+});
+
+test('rejects missing and archived Members and invalid slot numbers', async () => {
+  const owner = await createStaff();
+  const archived = await createMember({
+    isArchived: true,
+    archivedAt: new Date(),
+    archiveDateKey: '2026-12-11',
+    archiveReason: 'Already archived',
+    archivedBy: { id: String(owner._id), name: owner.name, role: owner.role },
+  });
+  const locker = await createLockerRecord(owner);
+  const missingId = new mongoose.Types.ObjectId();
+
+  await assert.rejects(
+    assignMemberToLocker(
+      {
+        lockerNumber: locker.number,
+        slotNumber: 1,
+        memberId: missingId,
+        actorSessionToken: owner.sessionToken,
+      },
+    ),
+    (error) => error.code === 'MEMBER_NOT_FOUND',
+  );
+  await assert.rejects(
+    assignMemberToLocker(
+      {
+        lockerNumber: locker.number,
+        slotNumber: 1,
+        memberId: archived._id,
+        actorSessionToken: owner.sessionToken,
+      },
+    ),
+    (error) => error.code === 'MEMBER_ARCHIVED',
+  );
+  await assert.rejects(
+    assignMemberToLocker(
+      {
+        lockerNumber: locker.number,
+        slotNumber: 5,
+        memberId: archived._id,
+        actorSessionToken: owner.sessionToken,
+      },
+    ),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+
+  assert.equal(await LockerAssignmentEvent.countDocuments({}), 0);
+  assert.equal((await Locker.findById(locker._id).lean()).slots[0].member, null);
+});
+
+test('rejects occupied slots and duplicate assignment without changing persisted state', async () => {
+  const owner = await createStaff();
+  const firstMember = await createMember();
+  const secondMember = await createMember();
+  const locker = await createLockerRecord(owner);
+  await assignMemberToLocker(
+    {
+      lockerNumber: locker.number,
+      slotNumber: 1,
+      memberId: firstMember._id,
+      actorSessionToken: owner.sessionToken,
+    },
+  );
+
+  await assert.rejects(
+    assignMemberToLocker(
+      {
+        lockerNumber: locker.number,
+        slotNumber: 1,
+        memberId: secondMember._id,
+        actorSessionToken: owner.sessionToken,
+      },
+    ),
+    (error) => error.code === 'LOCKER_SLOT_OCCUPIED',
+  );
+  await assert.rejects(
+    assignMemberToLocker(
+      {
+        lockerNumber: locker.number,
+        slotNumber: 2,
+        memberId: firstMember._id,
+        actorSessionToken: owner.sessionToken,
+      },
+    ),
+    (error) => error.code === 'MEMBER_ALREADY_ASSIGNED',
+  );
+
+  assert.equal((await Member.findById(firstMember._id).lean()).__v, 1);
+  assert.equal((await Member.findById(secondMember._id).lean()).__v, 0);
+  assert.equal(await LockerAssignmentEvent.countDocuments({}), 1);
+});
+
+test('reassigns atomically with release and assignment events and one version increment', async () => {
+  const owner = await createStaff();
+  const member = await createMember();
+  const oldLocker = await createLockerRecord(owner);
+  const newLocker = await createLockerRecord(owner);
+  await assignMemberToLocker(
+    {
+      lockerNumber: oldLocker.number,
+      slotNumber: 1,
+      memberId: member._id,
+      actorSessionToken: owner.sessionToken,
+    },
+  );
+
+  await reassignMemberLocker(
+    {
+      lockerNumber: newLocker.number,
+      slotNumber: 3,
+      memberId: member._id,
+      actorSessionToken: owner.sessionToken,
+    },
+  );
+
+  const [storedMember, oldRecord, newRecord, events] = await Promise.all([
+    Member.findById(member._id).lean(),
+    Locker.findById(oldLocker._id).lean(),
+    Locker.findById(newLocker._id).lean(),
+    LockerAssignmentEvent.find({ member: member._id }).lean(),
+  ]);
+  assert.equal(storedMember.__v, 2);
+  assert.equal(oldRecord.slots[0].member, null);
+  assert.equal(newRecord.slots[2].member.toString(), member._id.toString());
+  assert.deepEqual(
+    events.map(({ action }) => action).sort(),
+    ['assigned', 'assigned', 'released'],
+  );
+  assert.equal(events.filter(({ action }) => action === 'released')[0].slotNumber, 1);
+  assert.ok(events.some(({ action, slotNumber }) => action === 'assigned' && slotNumber === 3));
+});
+
+test('reassignment can place an unassigned Member and rejects occupied destinations', async () => {
+  const owner = await createStaff();
+  const member = await createMember();
+  const occupiedMember = await createMember();
+  const locker = await createLockerRecord(owner);
+  await assignMemberToLocker(
+    {
+      lockerNumber: locker.number,
+      slotNumber: 1,
+      memberId: occupiedMember._id,
+      actorSessionToken: owner.sessionToken,
+    },
+  );
+
+  await reassignMemberLocker(
+    {
+      lockerNumber: locker.number,
+      slotNumber: 2,
+      memberId: member._id,
+      actorSessionToken: owner.sessionToken,
+    },
+  );
+  await assert.rejects(
+    reassignMemberLocker(
+      {
+        lockerNumber: locker.number,
+        slotNumber: 1,
+        memberId: member._id,
+        actorSessionToken: owner.sessionToken,
+      },
+    ),
+    (error) => error.code === 'LOCKER_SLOT_OCCUPIED',
+  );
+
+  const storedMember = await Member.findById(member._id).lean();
+  const storedLocker = await Locker.findById(locker._id).lean();
+  assert.equal(storedMember.__v, 1);
+  assert.equal(storedLocker.slots[1].member.toString(), member._id.toString());
+  assert.equal(await LockerAssignmentEvent.countDocuments({ member: member._id }), 1);
+});
+
+test('rolls back a reassignment if the second history event fails', async () => {
+  const owner = await createStaff();
+  const member = await createMember();
+  const oldLocker = await createLockerRecord(owner);
+  const newLocker = await createLockerRecord(owner);
+  await assignMemberToLocker(
+    {
+      lockerNumber: oldLocker.number,
+      slotNumber: 1,
+      memberId: member._id,
+      actorSessionToken: owner.sessionToken,
+    },
+  );
+
+  const originalCreate = LockerAssignmentEvent.create;
+  let eventCalls = 0;
+  LockerAssignmentEvent.create = async (...args) => {
+    eventCalls += 1;
+    if (eventCalls === 2) throw new Error('Injected event write failure.');
+    return originalCreate.apply(LockerAssignmentEvent, args);
+  };
+  try {
+    await assert.rejects(
+      reassignMemberLocker(
+        {
+          lockerNumber: newLocker.number,
+          slotNumber: 2,
+          memberId: member._id,
+          actorSessionToken: owner.sessionToken,
+        },
+      ),
+      /Injected event write failure/,
+    );
+  } finally {
+    LockerAssignmentEvent.create = originalCreate;
+  }
+
+  const [storedMember, oldRecord, newRecord, events] = await Promise.all([
+    Member.findById(member._id).lean(),
+    Locker.findById(oldLocker._id).lean(),
+    Locker.findById(newLocker._id).lean(),
+    LockerAssignmentEvent.find({ member: member._id }).lean(),
+  ]);
+  assert.equal(storedMember.__v, 1);
+  assert.equal(oldRecord.slots[0].member.toString(), member._id.toString());
+  assert.equal(newRecord.slots[1].member, null);
+  assert.equal(events.length, 1);
+});
+
+test('releases an assigned slot and increments the Member version once', async () => {
+  const owner = await createStaff();
+  const member = await createMember();
+  const locker = await createLockerRecord(owner);
+  await assignMemberToLocker(
+    {
+      lockerNumber: locker.number,
+      slotNumber: 4,
+      memberId: member._id,
+      actorSessionToken: owner.sessionToken,
+    },
+  );
+
+  const result = await releaseLockerSlot(
+    { lockerNumber: locker.number, slotNumber: 4, actorSessionToken: owner.sessionToken },
+  );
+
+  const [storedMember, storedLocker, events] = await Promise.all([
+    Member.findById(member._id).lean(),
+    Locker.findById(locker._id).lean(),
+    LockerAssignmentEvent.find({ member: member._id }).lean(),
+  ]);
+  assert.equal(result.released, true);
+  assert.equal(storedMember.__v, 2);
+  assert.equal(storedLocker.slots[3].member, null);
+  assert.deepEqual(events.map(({ action }) => action).sort(), ['assigned', 'released']);
+});
+
+test('releasing an empty slot is a no-op with no event or version change', async () => {
+  const owner = await createStaff();
+  const member = await createMember();
+  const locker = await createLockerRecord(owner);
+
+  const result = await releaseLockerSlot(
+    { lockerNumber: locker.number, slotNumber: 1, actorSessionToken: owner.sessionToken },
+  );
+
+  assert.equal(result.released, false);
+  assert.equal((await Member.findById(member._id).lean()).__v, 0);
+  assert.equal(await LockerAssignmentEvent.countDocuments({}), 0);
+});
+
+test('ordinary release refuses to repair a dangling legacy assignment', async () => {
+  const owner = await createStaff();
+  const locker = await createLockerRecord(owner);
+  const danglingId = new mongoose.Types.ObjectId();
+  await Locker.collection.updateOne(
+    { _id: locker._id },
+    { $set: { 'slots.0.member': danglingId } },
+  );
+
+  await assert.rejects(
+    releaseLockerSlot(
+      {
+        lockerNumber: locker.number,
+        slotNumber: 1,
+        actorSessionToken: owner.sessionToken,
+      },
+    ),
+    (error) => error.code === 'MEMBER_NOT_FOUND',
+  );
+
+  assert.equal(
+    (await Locker.collection.findOne({ _id: locker._id })).slots[0].member.toString(),
+    danglingId.toString(),
+  );
+  assert.equal(await LockerAssignmentEvent.countDocuments({}), 0);
+});
+
+test('Owner archive releases every matching legacy slot and preserves unrelated and financial data', async () => {
+  const owner = await createStaff();
+  const spoofedActor = await createStaff('receptionist');
+  const member = await createMember({
+    balanceDueCents: 12_300,
+    historicalUnpaidDebtCents: 450,
+    historicalUnpaidDebts: [{
+      previousPlan: 'monthly',
+      unpaidAmountCents: 450,
+      previousExpiryDate: '2025-12-31',
+      recordedAt: new Date('2026-01-01T00:00:00.000Z'),
+    }],
+    needsFinancialReview: true,
+    financialReviewReason: 'Preserve this review.',
+    financialReviewResolvedAt: new Date('2026-02-01T00:00:00.000Z'),
+  });
+  const unrelated = await createMember();
+  const payment = await createPayment(member);
+  const locker = await createLockerRecord(owner);
+  await Locker.collection.updateOne(
+    { _id: locker._id },
+    {
+      $set: {
+        'slots.0.member': member._id,
+        'slots.1.member': member._id,
+        'slots.2.member': unrelated._id,
+      },
+    },
+  );
+  const financialBefore = await Member.collection.findOne({ _id: member._id });
+  const paymentBefore = await Payment.collection.findOne({ _id: payment._id });
+
+  const result = await archiveMember(
+    {
+      memberId: member._id,
+      reason: 'Membership cancelled.',
+      actorStaffId: spoofedActor._id,
+      actorSessionToken: owner.sessionToken,
+    },
+  );
+
+  const [storedMember, storedLocker, events, paymentAfter] = await Promise.all([
+    Member.collection.findOne({ _id: member._id }),
+    Locker.collection.findOne({ _id: locker._id }),
+    LockerAssignmentEvent.find({ member: member._id }).lean(),
+    Payment.collection.findOne({ _id: payment._id }),
+  ]);
+  assert.equal(result.releasedSlots, 2);
+  assert.equal(storedMember.isArchived, true);
+  assert.equal(storedMember.__v, 1);
+  assert.equal(storedMember.archivedBy.id, String(owner._id));
+  assert.equal(storedMember.archivedBy.role, 'owner');
+  assert.notEqual(storedMember.archivedBy.id, String(spoofedActor._id));
+  assert.equal(storedMember.archiveHistory[0].action, 'archived');
+  assert.equal(storedMember.archiveHistory[0].reason, 'Membership cancelled.');
+  assert.equal(storedLocker.slots[0].member, null);
+  assert.equal(storedLocker.slots[1].member, null);
+  assert.equal(storedLocker.slots[2].member.toString(), unrelated._id.toString());
+  assert.deepEqual(events.map(({ slotNumber, action }) => ({ slotNumber, action })).sort(
+    (left, right) => left.slotNumber - right.slotNumber,
+  ), [
+    { slotNumber: 1, action: 'released' },
+    { slotNumber: 2, action: 'released' },
+  ]);
+  for (const field of [
+    'balanceDueCents',
+    'historicalUnpaidDebtCents',
+    'historicalUnpaidDebts',
+    'needsFinancialReview',
+    'financialReviewReason',
+    'financialReviewResolvedAt',
+  ]) {
+    assert.deepEqual(storedMember[field], financialBefore[field]);
+  }
+  assert.deepEqual(paymentAfter, paymentBefore);
+});
+
+test('archive closes a valid freeze without extending expiry', async () => {
+  const owner = await createStaff();
+  const member = await createMember({
+    freezeState: {
+      frozenAt: new Date('2026-11-01T08:00:00.000Z'),
+      frozenDateKey: '2026-11-01',
+      reason: 'Travel',
+      frozenBy: { id: String(owner._id), name: owner.name, role: owner.role },
+      originalExpiryDate: '2027-01-01',
+    },
+    freezeHistory: [],
+  });
+
+  await archiveMember(
+    {
+      memberId: member._id,
+      reason: 'Archive during freeze.',
+      actorSessionToken: owner.sessionToken,
+    },
+  );
+
+  const stored = await Member.findById(member._id).lean();
+  assert.equal(stored.expiryDate, '2027-01-01');
+  assert.equal(stored.freezeState, null);
+  assert.equal(stored.freezeHistory[0].closedOnArchive, true);
+  assert.equal(stored.freezeHistory[0].daysExtended, 0);
+  assert.equal(stored.freezeHistory[0].previousExpiryDate, '2027-01-01');
+  assert.equal(stored.freezeHistory[0].newExpiryDate, '2027-01-01');
+});
+
+test('archive preserves malformed freeze metadata and marks it for review', async () => {
+  const owner = await createStaff();
+  const member = await createMember();
+  const legacyFreeze = { isFrozen: true, frozenAt: 'not-a-date', legacyNote: 'Keep me.' };
+  await Member.collection.updateOne(
+    { _id: member._id },
+    { $set: { freezeState: legacyFreeze } },
+  );
+
+  await archiveMember(
+    {
+      memberId: member._id,
+      reason: 'Archive legacy record.',
+      actorSessionToken: owner.sessionToken,
+    },
+  );
+
+  const stored = await Member.collection.findOne({ _id: member._id });
+  assert.equal(stored.isArchived, true);
+  assert.deepEqual(stored.freezeState, legacyFreeze);
+  assert.equal(stored.needsFreezeHistoryReview, true);
+  assert.ok(stored.freezeHistoryReviewReason);
+});
+
+test('only an active Owner can archive a Member', async () => {
+  const receptionist = await createStaff('receptionist');
+  const inactiveOwner = await createStaff('owner', 'deactivated');
+  const member = await createMember();
+
+  await assert.rejects(
+    archiveMember(
+      {
+        memberId: member._id,
+        reason: 'Unauthorized archive.',
+        actorSessionToken: receptionist.sessionToken,
+      },
+    ),
+    (error) => error.code === 'NOT_AUTHORIZED',
+  );
+  await assert.rejects(
+    createLocker({
+      number: nextLockerNumber(),
+      actorSessionToken: inactiveOwner.sessionToken,
+    }),
+    (error) => error.code === 'SESSION_INVALID',
+  );
+
+  const stored = await Member.findById(member._id).lean();
+  assert.equal(stored.isArchived, false);
+  assert.equal(stored.__v, 0);
+  assert.equal(await Locker.countDocuments({}), 0);
+  assert.equal(await LockerAssignmentEvent.countDocuments({}), 0);
+});
+
+test('revocation and deactivation racing the authentication fence reject the stale operation', async () => {
+  const actor = await createStaff('owner');
+  const receptionist = await createStaff('receptionist');
+  const member = await createMember();
+  const locker = await createLockerRecord(receptionist);
+  const originalFindOneAndUpdate = Session.findOneAndUpdate;
+  let raced = false;
+
+  Session.findOneAndUpdate = function findOneAndUpdateWithRevocationRace(filter, ...args) {
+    const query = originalFindOneAndUpdate.call(this, filter, ...args);
+    if (!raced && filter?.revokedAt === null) {
+      raced = true;
+      return {
+        lean: async (...leanArgs) => {
+          const now = new Date();
+          await Promise.all([
+            Session.collection.updateOne(
+              { tokenHash: hashOpaqueToken(actor.sessionToken) },
+              {
+                $set: {
+                  revokedAt: now,
+                  cleanupAt: new Date(now.getTime() + 60 * 60 * 1000),
+                },
+              },
+            ),
+            Staff.collection.updateOne(
+              { _id: actor._id },
+              {
+                $set: { status: 'deactivated' },
+                $inc: { authVersion: 1, authFence: 1 },
+              },
+            ),
+          ]);
+          return query.lean(...leanArgs);
+        },
+      };
+    }
+    return query;
+  };
+
+  try {
+    await assert.rejects(
+      assignMemberToLocker({
+        lockerNumber: locker.number,
+        slotNumber: 1,
+        memberId: member._id,
+        actorSessionToken: actor.sessionToken,
+      }),
+      (error) => error.code === 'SESSION_INVALID',
+    );
+  } finally {
+    Session.findOneAndUpdate = originalFindOneAndUpdate;
+  }
+
+  const [storedMember, storedLocker, events, storedActor] = await Promise.all([
+    Member.findById(member._id).lean(),
+    Locker.findById(locker._id).lean(),
+    LockerAssignmentEvent.find({ member: member._id }).lean(),
+    Staff.findById(actor._id).lean(),
+  ]);
+  assert.equal(raced, true);
+  assert.equal(storedMember.__v, 0);
+  assert.equal(storedLocker.slots[0].member, null);
+  assert.equal(events.length, 0);
+  assert.equal(storedActor.status, 'deactivated');
+});
+
+test('archive rejects an already archived Member', async () => {
+  const owner = await createStaff();
+  const archived = await createMember({
+    isArchived: true,
+    archivedAt: new Date(),
+    archiveDateKey: '2026-12-11',
+    archiveReason: 'Already archived.',
+    archivedBy: { id: String(owner._id), name: owner.name, role: owner.role },
+  });
+
+  await assert.rejects(
+    archiveMember(
+      {
+        memberId: archived._id,
+        reason: 'Archive again.',
+        actorSessionToken: owner.sessionToken,
+      },
+    ),
+    (error) => error.code === 'MEMBER_ALREADY_ARCHIVED',
+  );
+  assert.equal((await Member.findById(archived._id).lean()).__v, 0);
+});
+
+test('archive rolls back locker and history changes when event creation fails', async () => {
+  const owner = await createStaff();
+  const member = await createMember();
+  const locker = await createLockerRecord(owner);
+  await Locker.collection.updateOne(
+    { _id: locker._id },
+    { $set: { 'slots.0.member': member._id } },
+  );
+
+  const originalCreate = LockerAssignmentEvent.create;
+  LockerAssignmentEvent.create = async () => {
+    throw new Error('Injected event write failure.');
+  };
+  try {
+    await assert.rejects(
+      archiveMember(
+        {
+          memberId: member._id,
+          reason: 'Rollback archive.',
+          actorSessionToken: owner.sessionToken,
+        },
+      ),
+      /Injected event write failure/,
+    );
+  } finally {
+    LockerAssignmentEvent.create = originalCreate;
+  }
+
+  const [storedMember, storedLocker] = await Promise.all([
+    Member.collection.findOne({ _id: member._id }),
+    Locker.collection.findOne({ _id: locker._id }),
+  ]);
+  assert.equal(storedMember.isArchived, false);
+  assert.equal(storedMember.__v, 0);
+  assert.equal(storedLocker.slots[0].member.toString(), member._id.toString());
+  assert.equal(await LockerAssignmentEvent.countDocuments({}), 0);
+});
+
+test('archive rolls back locker and event writes when Member compare-and-swap fails', async () => {
+  const owner = await createStaff();
+  const member = await createMember();
+  const locker = await createLockerRecord(owner);
+  await Locker.collection.updateOne(
+    { _id: locker._id },
+    { $set: { 'slots.0.member': member._id } },
+  );
+
+  const originalUpdateOne = Member.updateOne;
+  Member.updateOne = async () => ({ matchedCount: 0 });
+  try {
+    await assert.rejects(
+      archiveMember(
+        {
+          memberId: member._id,
+          reason: 'Stale archive.',
+          actorSessionToken: owner.sessionToken,
+        },
+      ),
+      (error) => error.code === 'CONCURRENT_MODIFICATION',
+    );
+  } finally {
+    Member.updateOne = originalUpdateOne;
+  }
+
+  const [storedMember, storedLocker] = await Promise.all([
+    Member.collection.findOne({ _id: member._id }),
+    Locker.collection.findOne({ _id: locker._id }),
+  ]);
+  assert.equal(storedMember.isArchived, false);
+  assert.equal(storedMember.__v, 0);
+  assert.equal(storedLocker.slots[0].member.toString(), member._id.toString());
+  assert.equal(await LockerAssignmentEvent.countDocuments({}), 0);
+});
+
+test('missing and malformed Member versions fail closed', async () => {
+  const owner = await createStaff();
+  const missingVersion = await createMember();
+  const malformedVersion = await createMember();
+  const locker = await createLockerRecord(owner);
+  await Member.collection.updateOne({ _id: missingVersion._id }, { $unset: { __v: '' } });
+  await Member.collection.updateOne({ _id: malformedVersion._id }, { $set: { __v: '0' } });
+
+  await assert.rejects(
+    assignMemberToLocker(
+      {
+        lockerNumber: locker.number,
+        slotNumber: 1,
+        memberId: missingVersion._id,
+        actorSessionToken: owner.sessionToken,
+      },
+    ),
+    (error) => error.code === 'MEMBER_VERSION_INVALID',
+  );
+  await assert.rejects(
+    archiveMember(
+      {
+        memberId: malformedVersion._id,
+        reason: 'Invalid version.',
+        actorSessionToken: owner.sessionToken,
+      },
+    ),
+    (error) => error.code === 'MEMBER_VERSION_INVALID',
+  );
+
+  assert.equal(await LockerAssignmentEvent.countDocuments({}), 0);
+  assert.equal((await Locker.collection.findOne({ _id: locker._id })).slots[0].member, null);
+});
+
+test('concurrent assignment and archive cannot leave an archived Member assigned', async () => {
+  const owner = await createStaff();
+  const receptionist = await createStaff('receptionist');
+  const member = await createMember();
+  const locker = await createLockerRecord(receptionist);
+
+  const results = await Promise.allSettled([
+    assignMemberToLocker(
+      {
+        lockerNumber: locker.number,
+        slotNumber: 1,
+        memberId: member._id,
+        actorSessionToken: receptionist.sessionToken,
+      },
+    ),
+    archiveMember(
+      {
+        memberId: member._id,
+        reason: 'Concurrent archive.',
+        actorSessionToken: owner.sessionToken,
+      },
+    ),
+  ]);
+  const successes = results.filter(({ status }) => status === 'fulfilled').length;
+  const [storedMember, storedLocker, events] = await Promise.all([
+    Member.findById(member._id).lean(),
+    Locker.findById(locker._id).lean(),
+    LockerAssignmentEvent.find({ member: member._id }).lean(),
+  ]);
+  const assignedSlots = storedLocker.slots.filter(({ member: assigned }) => assigned !== null);
+
+  assert.ok(successes >= 1);
+  assert.ok(successes <= 2);
+  assert.equal(storedMember.__v, successes);
+  if (storedMember.isArchived) {
+    assert.equal(assignedSlots.length, 0);
+  }
+  assert.ok(assignedSlots.length <= 1);
+  assert.equal(events.filter(({ action }) => action === 'assigned').length, Number(
+    results[0].status === 'fulfilled',
+  ));
+});
+
+test('concurrent assignments of one Member commit at most one assignment', async () => {
+  const firstActor = await createStaff('owner');
+  const secondActor = await createStaff('receptionist');
+  const member = await createMember();
+  const firstLocker = await createLockerRecord(firstActor);
+  const secondLocker = await createLockerRecord(secondActor);
+
+  const results = await Promise.allSettled([
+    assignMemberToLocker(
+      {
+        lockerNumber: firstLocker.number,
+        slotNumber: 1,
+        memberId: member._id,
+        actorSessionToken: firstActor.sessionToken,
+      },
+    ),
+    assignMemberToLocker(
+      {
+        lockerNumber: secondLocker.number,
+        slotNumber: 2,
+        memberId: member._id,
+        actorSessionToken: secondActor.sessionToken,
+      },
+    ),
+  ]);
+  const successCount = results.filter(({ status }) => status === 'fulfilled').length;
+  const [storedMember, lockers, events] = await Promise.all([
+    Member.findById(member._id).lean(),
+    Locker.find({}).lean(),
+    LockerAssignmentEvent.find({ member: member._id }).lean(),
+  ]);
+  const assignments = lockers.flatMap((locker) => locker.slots
+    .filter((slot) => slot.member?.toString() === member._id.toString()));
+
+  assert.equal(successCount, 1);
+  assert.equal(storedMember.__v, 1);
+  assert.equal(assignments.length, 1);
+  assert.equal(events.length, 1);
+});
