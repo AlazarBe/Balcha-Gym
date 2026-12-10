@@ -6,3 +6,5 @@ export { PasswordResetInvitation } from './passwordResetInvitation.js';
 export { RateLimitCounter } from './rateLimitCounter.js';
 export { PreAuthChallenge } from './preAuthChallenge.js';
 export { SecurityAuditEvent } from './securityAuditEvent.js';
+export { Member } from './member.js';
+export { Counter } from './counter.js';
