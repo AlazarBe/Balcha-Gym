@@ -9,5 +9,7 @@ export { SecurityAuditEvent } from './securityAuditEvent.js';
 export { Member } from './member.js';
 export { Counter } from './counter.js';
 export { Payment } from './payment.js';
+export { MemberIdempotency } from './memberIdempotency.js';
+export { MemberAuditEvent } from './memberAuditEvent.js';
 export { Locker } from './locker.js';
 export { LockerAssignmentEvent } from './lockerAssignmentEvent.js';

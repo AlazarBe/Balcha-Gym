@@ -1,0 +1,1554 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createHash, randomUUID } from 'node:crypto';
+import { Writable } from 'node:stream';
+import mongoose from 'mongoose';
+import { MongoMemoryReplSet } from 'mongodb-memory-server';
+import { createErrorHandler } from '../../src/middleware/errorHandler.js';
+import {
+  Counter,
+  Member,
+  MemberAuditEvent,
+  MemberIdempotency,
+  Payment,
+  Session,
+  Staff,
+} from '../../src/models/index.js';
+import {
+  getMember,
+  getMemberPayments,
+  listMembers,
+  registerMember,
+  updateMemberContact,
+} from '../../src/services/memberService.js';
+import { AppError } from '../../src/errors/AppError.js';
+import { canonicalizeJson } from '../../src/utils/canonicalJson.js';
+import { createLogger } from '../../src/utils/logger.js';
+import { createOpaqueToken } from '../../src/utils/opaqueToken.js';
+
+let replicaSet;
+let nextStaffNumber = 1;
+const models = [
+  Counter,
+  Member,
+  MemberAuditEvent,
+  MemberIdempotency,
+  Payment,
+  Session,
+  Staff,
+];
+
+test.before(async () => {
+  replicaSet = await MongoMemoryReplSet.create({
+    replSet: { count: 1, storageEngine: 'wiredTiger' },
+  });
+  await mongoose.connect(replicaSet.getUri(), {
+    dbName: 'balcha_gym_member_service_test',
+  });
+  await Promise.all(models.map((model) => model.init()));
+});
+
+test.after(async () => {
+  await mongoose.disconnect();
+  await replicaSet?.stop();
+});
+
+test.beforeEach(async () => {
+  nextStaffNumber = 1;
+  await Promise.all(models.map((model) => model.collection.deleteMany({})));
+  await Counter.create({ key: 'memberId', sequence: 0 });
+});
+
+function validInput(actorSessionToken, overrides = {}) {
+  return {
+    actorSessionToken,
+    idempotencyKey: randomUUID(),
+    fullName: '  Abel Tesfaye ',
+    phone: '+251 911 111 111',
+    plan: 'monthly',
+    joinDate: '2026-01-31',
+    amountCents: 80_000,
+    method: 'cash',
+    ...overrides,
+  };
+}
+
+async function createMemberFixture(sequence, { isArchived = false, plan = 'monthly' } = {}) {
+  const member = {
+    memberSequence: sequence,
+    memberId: `GYM-${String(sequence).padStart(4, '0')}`,
+    fullName: `Member ${sequence}`,
+    phone: `09${String(sequence).padStart(8, '0')}`,
+    normalizedPhone: `09${String(sequence).padStart(8, '0')}`,
+    plan,
+    joinDate: '2026-01-01',
+    expiryDate: '2027-01-01',
+    balanceDueCents: 0,
+    historicalUnpaidDebtCents: 0,
+    isArchived,
+  };
+  if (isArchived) {
+    member.archivedAt = new Date('2026-06-01T00:00:00.000Z');
+    member.archiveDateKey = '2026-06-01';
+    member.archiveReason = 'Test archive';
+    member.archivedBy = {
+      id: new mongoose.Types.ObjectId().toString(),
+      name: 'Test Owner',
+      role: 'owner',
+    };
+  }
+  return Member.create(member);
+}
+
+function decodeCursor(cursor) {
+  return JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+}
+
+function encodeCursor(cursor) {
+  return Buffer.from(canonicalizeJson(cursor), 'utf8').toString('base64url');
+}
+
+test('canonical JSON follows RFC 8785 property and number serialization', () => {
+  assert.equal(
+    canonicalizeJson({
+      numbers: [Number('333333333.33333329'), 1e30, 4.5, 2e-3, 1e-27],
+      '€': '€',
+      a: true,
+    }),
+    '{"a":true,"numbers":[333333333.3333333,1e+30,4.5,0.002,1e-27],"€":"€"}',
+  );
+  assert.equal(
+    canonicalizeJson({
+      nested: [{ z: -0, a: [Number.MIN_VALUE, Number.MAX_VALUE] }],
+      string: 'quote" slash\\ backspace\b formfeed\f newline\n carriage\r tab\t control\u0001 café 😀',
+    }),
+    '{"nested":[{"a":[5e-324,1.7976931348623157e+308],"z":0}],"string":"quote\\" slash\\\\ backspace\\b formfeed\\f newline\\n carriage\\r tab\\t control\\u0001 café 😀"}',
+  );
+  assert.equal(
+    canonicalizeJson({ '\uE000': 2, '\u{10000}': 1 }),
+    '{"𐀀":1,"":2}',
+  );
+  const nullPrototypeObject = Object.create(null);
+  Object.defineProperty(nullPrototypeObject, '__proto__', {
+    value: 'data',
+    enumerable: true,
+  });
+  assert.equal(canonicalizeJson(nullPrototypeObject), '{"__proto__":"data"}');
+});
+
+test('canonical JSON rejects array accessors without invoking them', () => {
+  let getterCalls = 0;
+  const accessorArray = [];
+  Object.defineProperty(accessorArray, '0', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      getterCalls += 1;
+      return 'must not be read';
+    },
+  });
+  accessorArray.length = 1;
+
+  assert.throws(() => canonicalizeJson(accessorArray), TypeError);
+  assert.equal(getterCalls, 0);
+
+  const nestedArray = [{ values: accessorArray }];
+  assert.throws(() => canonicalizeJson(nestedArray), TypeError);
+  assert.equal(getterCalls, 0);
+});
+
+test('canonical JSON rejects malformed arrays and accessor object properties explicitly', () => {
+  let getterCalls = 0;
+  const accessorObject = {};
+  Object.defineProperty(accessorObject, 'value', {
+    enumerable: true,
+    get() {
+      getterCalls += 1;
+      return 1;
+    },
+  });
+  assert.throws(() => canonicalizeJson(accessorObject), TypeError);
+  assert.equal(getterCalls, 0);
+
+  assert.equal(canonicalizeJson([1, { b: 2, a: [true, null, 'x'] }]), '[1,{"a":[true,null,"x"],"b":2}]');
+  assert.throws(() => canonicalizeJson(new Array(1)), TypeError);
+
+  const extraProperty = [1];
+  Object.defineProperty(extraProperty, 'extra', { value: 2 });
+  assert.throws(() => canonicalizeJson(extraProperty), TypeError);
+
+  const symbolProperty = [1];
+  symbolProperty[Symbol('extra')] = 2;
+  assert.throws(() => canonicalizeJson(symbolProperty), TypeError);
+
+  const customPrototype = [];
+  Object.setPrototypeOf(customPrototype, Object.create(Array.prototype));
+  assert.throws(() => canonicalizeJson(customPrototype), TypeError);
+
+  for (const unsupported of [
+    undefined,
+    null,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    1n,
+    Symbol('unsupported'),
+    () => {},
+    new Date(),
+    [undefined],
+  ]) {
+    if (unsupported === null) {
+      assert.equal(canonicalizeJson(unsupported), 'null');
+    } else {
+      assert.throws(() => canonicalizeJson(unsupported), TypeError);
+    }
+  }
+  assert.throws(() => canonicalizeJson('\uD800'), TypeError);
+});
+
+test('canonical JSON rejects cycles with a deliberate validation error', () => {
+  const assertCycleRejected = (value) => {
+    assert.throws(
+      () => canonicalizeJson(value),
+      (error) => error instanceof TypeError
+        && error.message === 'Canonical JSON values must not contain cyclic references.',
+    );
+  };
+
+  const selfReferencingObject = {};
+  selfReferencingObject.self = selfReferencingObject;
+  assertCycleRejected(selfReferencingObject);
+
+  const selfReferencingArray = [];
+  selfReferencingArray.push(selfReferencingArray);
+  assertCycleRejected(selfReferencingArray);
+
+  const indirectRoot = {};
+  const indirectChild = { parent: indirectRoot };
+  indirectRoot.child = indirectChild;
+  assertCycleRejected(indirectRoot);
+
+  const mixedObject = {};
+  const mixedArray = [mixedObject];
+  mixedObject.entries = mixedArray;
+  assertCycleRejected(mixedObject);
+});
+
+test('canonical JSON permits shared references and deep valid nesting', () => {
+  const shared = { values: [1, { ok: true }] };
+  assert.equal(
+    canonicalizeJson({ left: shared, right: { shared } }),
+    '{"left":{"values":[1,{"ok":true}]},"right":{"shared":{"values":[1,{"ok":true}]}}}',
+  );
+
+  let value = 'leaf';
+  let expected = '"leaf"';
+  for (let index = 0; index < 256; index += 1) {
+    value = { nested: value };
+    expected = `{"nested":${expected}}`;
+  }
+  assert.equal(canonicalizeJson(value), expected);
+});
+
+async function createStaffSession({
+  role = 'owner',
+  status = 'active',
+  expired = false,
+  revoked = false,
+} = {}) {
+  const suffix = String(nextStaffNumber).padStart(7, '0');
+  nextStaffNumber += 1;
+  const phone = `091${suffix}`;
+  const staff = await Staff.create({
+    name: `Test ${role}`,
+    normalizedName: `test ${role} ${suffix}`,
+    phone,
+    normalizedPhone: phone,
+    role,
+    status,
+    passwordHash: '$argon2id$v=19$member-service-test',
+  });
+  const { token, tokenHash } = createOpaqueToken();
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 60 * 60 * 1000);
+  const idleExpiresAt = expired ? new Date(now.getTime() - 1) : expiresAt;
+  await Session.create({
+    staffId: staff._id,
+    tokenHash,
+    authVersion: staff.authVersion,
+    createdAt: now,
+    lastActivityAt: now,
+    idleExpiresAt,
+    absoluteExpiresAt: expiresAt,
+    cleanupAt: expiresAt,
+    revokedAt: revoked ? now : null,
+    revocationReason: revoked ? 'logout' : null,
+  });
+  return { staff, sessionToken: token };
+}
+
+async function createStaffWithUnsupportedRole() {
+  const staffId = new mongoose.Types.ObjectId();
+  const suffix = String(nextStaffNumber).padStart(7, '0');
+  nextStaffNumber += 1;
+  const phone = `091${suffix}`;
+  const now = new Date();
+  await Staff.collection.insertOne({
+    _id: staffId,
+    name: 'Unsupported Role',
+    normalizedName: `unsupported role ${suffix}`,
+    phone,
+    normalizedPhone: phone,
+    role: 'manager',
+    status: 'active',
+    passwordHash: '$argon2id$v=19$member-service-test',
+    authVersion: 0,
+    authFence: 0,
+    createdAt: now,
+    updatedAt: now,
+  });
+  const { token, tokenHash } = createOpaqueToken();
+  const expiresAt = new Date(now.getTime() + 60 * 60 * 1000);
+  await Session.create({
+    staffId,
+    tokenHash,
+    authVersion: 0,
+    createdAt: now,
+    lastActivityAt: now,
+    idleExpiresAt: expiresAt,
+    absoluteExpiresAt: expiresAt,
+    cleanupAt: expiresAt,
+  });
+  return token;
+}
+
+async function assertNoRegistrationWrites(expectedSequence = 0) {
+  assert.equal(await Member.countDocuments({}), 0);
+  assert.equal(await Payment.countDocuments({}), 0);
+  assert.equal(await MemberAuditEvent.countDocuments({}), 0);
+  assert.equal(await MemberIdempotency.countDocuments({}), 0);
+  const counter = await Counter.findOne({ key: 'memberId' }).lean();
+  assert.equal(counter.sequence, expectedSequence);
+}
+
+async function injectFailureAfterWrite(stage, operation) {
+  const stageModels = {
+    Member: Member,
+    Payment,
+    MemberAuditEvent,
+    MemberIdempotency,
+  };
+
+  if (stage === 'Counter') {
+    const originalExec = Counter.Query.prototype.exec;
+    Counter.Query.prototype.exec = async function execThenFail(...args) {
+      const isCounterIncrement = this.model?.modelName === 'Counter'
+        && this.op === 'findOneAndUpdate';
+      const result = await originalExec.apply(this, args);
+      if (isCounterIncrement) throw new Error(`Injected failure after ${stage}.`);
+      return result;
+    };
+    try {
+      await operation();
+    } finally {
+      Counter.Query.prototype.exec = originalExec;
+    }
+    return;
+  }
+
+  const model = stageModels[stage];
+  const originalCreate = model.create;
+  model.create = async function createThenFail(...args) {
+    await originalCreate.apply(this, args);
+    throw new Error(`Injected failure after ${stage}.`);
+  };
+  try {
+    await operation();
+  } finally {
+    model.create = originalCreate;
+  }
+}
+
+test('Owner and Receptionist register Members with fenced actor snapshots', async () => {
+  for (const role of ['owner', 'receptionist']) {
+    const actor = await createStaffSession({ role });
+    const input = validInput(actor.sessionToken, {
+      phone: role === 'owner' ? '0911111111' : '0922222222',
+    });
+    const response = await registerMember(input);
+    const event = await MemberAuditEvent.findOne({ memberIdSnapshot: response.member.memberId }).lean();
+
+    assert.equal(response.member.memberId, role === 'owner' ? 'GYM-0001' : 'GYM-0002');
+    assert.equal(response.member.fullName, 'Abel Tesfaye');
+    assert.equal(event.actorStaffId.toString(), actor.staff._id.toString());
+    assert.equal(event.actorSnapshot.role, role);
+    assert.equal(event.actorSnapshot.name, actor.staff.name);
+  }
+  assert.equal(await Member.countDocuments({}), 2);
+  assert.equal(await Payment.countDocuments({}), 2);
+  assert.equal(await MemberAuditEvent.countDocuments({}), 2);
+  assert.equal(await MemberIdempotency.countDocuments({}), 2);
+  assert.equal((await Counter.findOne({ key: 'memberId' }).lean()).sequence, 2);
+});
+
+test('rejects invalid, expired, revoked, deactivated, and unauthorized sessions', async () => {
+  const owner = await createStaffSession();
+  const expired = await createStaffSession({ expired: true });
+  const revoked = await createStaffSession({ revoked: true });
+  const deactivated = await createStaffSession({ status: 'deactivated' });
+  const unsupportedRoleToken = await createStaffWithUnsupportedRole();
+
+  for (const sessionToken of [
+    'not-a-session-token',
+    expired.sessionToken,
+    revoked.sessionToken,
+    deactivated.sessionToken,
+  ]) {
+    await assert.rejects(
+      registerMember(validInput(sessionToken)),
+      (error) => error.code === 'SESSION_INVALID',
+    );
+    await assertNoRegistrationWrites();
+  }
+
+  await assert.rejects(
+    registerMember(validInput(owner.sessionToken, { actorSessionToken: unsupportedRoleToken })),
+    (error) => error.code === 'NOT_AUTHORIZED',
+  );
+  await assertNoRegistrationWrites();
+});
+
+test('caller-supplied actor metadata cannot override the authenticated actor', async () => {
+  const owner = await createStaffSession({ role: 'owner' });
+  const receptionist = await createStaffSession({ role: 'receptionist' });
+  const spoofed = validInput(receptionist.sessionToken, {
+    actorStaffId: owner.staff._id,
+    role: 'owner',
+  });
+
+  await assert.rejects(
+    registerMember(spoofed),
+    (error) => error instanceof AppError && error.code === 'INVALID_INPUT',
+  );
+  await assertNoRegistrationWrites();
+
+  const response = await registerMember(validInput(receptionist.sessionToken));
+  const event = await MemberAuditEvent.findOne({ memberIdSnapshot: response.member.memberId }).lean();
+  assert.equal(event.actorStaffId.toString(), receptionist.staff._id.toString());
+  assert.equal(event.actorSnapshot.role, 'receptionist');
+});
+
+test('rejects accessors and unsupported own properties before registration writes', async () => {
+  const actor = await createStaffSession();
+  const staffBefore = await Staff.findById(actor.staff._id).lean();
+  const sessionBefore = await Session.findOne({ staffId: actor.staff._id }).lean();
+  let getterCalls = 0;
+  let setterCalls = 0;
+
+  const getterInput = validInput(actor.sessionToken);
+  Object.defineProperty(getterInput, 'fullName', {
+    enumerable: true,
+    get() {
+      getterCalls += 1;
+      return 'Getter should not run';
+    },
+  });
+
+  const setterInput = validInput(actor.sessionToken);
+  Object.defineProperty(setterInput, 'phone', {
+    enumerable: true,
+    set() {
+      setterCalls += 1;
+    },
+  });
+
+  const unsupportedNonEnumerableInput = validInput(actor.sessionToken);
+  Object.defineProperty(unsupportedNonEnumerableInput, 'isAdmin', {
+    value: true,
+    enumerable: false,
+  });
+
+  const allowedNonEnumerableInput = validInput(actor.sessionToken);
+  Object.defineProperty(allowedNonEnumerableInput, 'address', {
+    value: 'Hidden address',
+    enumerable: false,
+  });
+
+  const symbolInput = validInput(actor.sessionToken);
+  symbolInput[Symbol('unsupported')] = true;
+
+  for (const input of [
+    getterInput,
+    setterInput,
+    unsupportedNonEnumerableInput,
+    allowedNonEnumerableInput,
+    symbolInput,
+  ]) {
+    await assert.rejects(
+      registerMember(input),
+      (error) => error instanceof AppError && error.code === 'INVALID_INPUT',
+    );
+    await assertNoRegistrationWrites();
+  }
+
+  assert.equal(getterCalls, 0);
+  assert.equal(setterCalls, 0);
+  const staffAfter = await Staff.findById(actor.staff._id).lean();
+  const sessionAfter = await Session.findOne({ staffId: actor.staff._id }).lean();
+  assert.equal(staffAfter.authFence, staffBefore.authFence);
+  assert.equal(sessionAfter.authorizationFence, sessionBefore.authorizationFence);
+
+  const response = await registerMember(validInput(actor.sessionToken));
+  assert.equal(response.member.memberId, 'GYM-0001');
+  assert.equal(await Member.countDocuments({}), 1);
+});
+
+test('atomically creates Member, Payment, audit, idempotency, and Counter updates', async () => {
+  const actor = await createStaffSession();
+  const input = validInput(actor.sessionToken);
+  const before = new Date();
+  const response = await registerMember(input);
+  const after = new Date();
+
+  const [member, payment, event, record, counter] = await Promise.all([
+    Member.findOne({ memberId: response.member.memberId }).lean(),
+    Payment.findOne({ member: (await Member.findOne({ memberId: response.member.memberId }).select('_id'))._id }).lean(),
+    MemberAuditEvent.findOne({ memberIdSnapshot: response.member.memberId }).lean(),
+    MemberIdempotency.findOne({ operation: 'member.register' }).lean(),
+    Counter.findOne({ key: 'memberId' }).lean(),
+  ]);
+  assert.equal(await Member.countDocuments({}), 1);
+  assert.equal(await Payment.countDocuments({}), 1);
+  assert.equal(await MemberAuditEvent.countDocuments({}), 1);
+  assert.equal(await MemberIdempotency.countDocuments({}), 1);
+
+  assert.equal(counter.sequence, member.memberSequence);
+  assert.equal(member.memberId, 'GYM-0001');
+  assert.equal(member.fullName, 'Abel Tesfaye');
+  assert.equal(member.phone, '0911111111');
+  assert.equal(member.joinDate, '2026-01-31');
+  assert.equal(member.expiryDate, '2026-02-28');
+  assert.equal(member.balanceDueCents, 0);
+  assert.equal(member.historicalUnpaidDebtCents, 0);
+  assert.equal(member.__v, 0);
+
+  assert.equal(payment.member.toString(), member._id.toString());
+  assert.equal(payment.amountCents, 80_000);
+  assert.equal(payment.coversUntil, member.expiryDate);
+  assert.equal(payment.isPartial, false);
+  assert.equal(payment.isInstallment, false);
+  assert.equal(payment.balanceDueCents, member.balanceDueCents);
+  assert.equal(payment.priorUnpaidPreservedCents, 0);
+  assert.equal(payment.balanceTrackedOnMember, true);
+  assert.ok(payment.createdAt >= before && payment.createdAt <= after);
+
+  assert.equal(event._id.toString(), record.auditEventId.toString());
+  assert.equal(event.idempotencyRecordId.toString(), record._id.toString());
+  assert.equal(event.member.toString(), member._id.toString());
+  assert.equal(event.action, 'member.registered');
+  assert.equal(event.memberVersionBefore, null);
+  assert.equal(event.memberVersionAfter, member.__v);
+  assert.equal(event.before, null);
+  assert.equal(event.after.contact.fullName, member.fullName);
+  assert.equal(event.after.membership.balanceDueCents, member.balanceDueCents);
+  assert.ok(event.occurredAt >= before && event.occurredAt <= after);
+
+  assert.equal(record.state, 'completed');
+  assert.equal(record.responseVersion, 1);
+  assert.equal(record.keyHash, createHash('sha256')
+    .update(input.idempotencyKey.toLowerCase(), 'utf8')
+    .digest('hex'));
+  assert.equal(record.requestFingerprint, createHash('sha256')
+    .update(canonicalizeJson({
+      provided: {
+        fullName: 'Abel Tesfaye',
+        phone: '0911111111',
+        plan: 'monthly',
+        joinDate: '2026-01-31',
+        amountCents: 80_000,
+        method: 'cash',
+      },
+      effective: {
+        fullName: 'Abel Tesfaye',
+        phone: '0911111111',
+        photoUrl: null,
+        address: '',
+        emergencyContact: '',
+        plan: 'monthly',
+        joinDate: '2026-01-31',
+        amountCents: 80_000,
+        method: 'cash',
+        expiryDate: '2026-02-28',
+        balanceDueCents: 0,
+      },
+    }), 'utf8')
+    .digest('hex'));
+  assert.equal(JSON.stringify(record).includes(input.idempotencyKey), false);
+  assert.deepEqual(response, record.responseSnapshot);
+  assert.equal('memberSequence' in response.member, false);
+  assert.equal('_id' in response.member, false);
+  assert.equal('actorStaffId' in response, false);
+});
+
+test('applies integer-cent registration prices, balances, and Addis date-only calculations', async () => {
+  const actor = await createStaffSession();
+  const cases = [
+    {
+      plan: 'monthly',
+      amountCents: 80_000,
+      expectedBalance: 0,
+      expectedExpiry: '2026-02-28',
+      phone: '0911111111',
+    },
+    {
+      plan: 'quarterly',
+      amountCents: 220_000,
+      expectedBalance: 0,
+      expectedExpiry: '2026-04-30',
+      phone: '0922222222',
+    },
+    {
+      plan: 'yearly',
+      amountCents: 50_000,
+      expectedBalance: 750_000,
+      expectedExpiry: '2026-02-23',
+      phone: '0933333333',
+    },
+    {
+      plan: 'yearly',
+      amountCents: 800_000,
+      expectedBalance: 0,
+      expectedExpiry: '2027-01-31',
+      phone: '0944444444',
+    },
+  ];
+
+  for (const item of cases) {
+    const {
+      expectedBalance,
+      expectedExpiry,
+      ...registrationOverrides
+    } = item;
+    const response = await registerMember(
+      validInput(actor.sessionToken, registrationOverrides),
+    );
+    const member = await Member.findOne({ memberId: response.member.memberId }).lean();
+    const payment = await Payment.findOne({ member: member._id }).lean();
+    assert.equal(member.joinDate, '2026-01-31');
+    assert.equal(member.expiryDate, expectedExpiry);
+    assert.equal(member.balanceDueCents, expectedBalance);
+    assert.equal(payment.amountCents, item.amountCents);
+    assert.equal(payment.balanceDueCents, expectedBalance);
+    assert.equal(payment.isPartial, expectedBalance > 0);
+    assert.equal(payment.isInstallment, false);
+  }
+});
+
+test('rejects invalid amounts, dates, methods, and caller-supplied server fields', async () => {
+  const actor = await createStaffSession();
+  const invalidCases = [
+    { plan: 'monthly', amountCents: 79_999 },
+    { plan: 'quarterly', amountCents: 220_001 },
+    { plan: 'yearly', amountCents: 49_999 },
+    { plan: 'yearly', amountCents: 800_001 },
+    { amountCents: '80000' },
+    { amountCents: 1.5 },
+    { amountCents: 0 },
+    { amountCents: -1 },
+    { amountCents: Number.NaN },
+    { amountCents: Number.POSITIVE_INFINITY },
+    { amountCents: Number.MAX_SAFE_INTEGER + 1 },
+    { joinDate: '2026-02-30' },
+    { joinDate: '9999-12-31' },
+    { method: 'credit' },
+    { idempotencyKey: 'not-a-uuid' },
+    { createdAt: new Date() },
+    { memberId: 'GYM-9999' },
+    { memberSequence: 9999 },
+    { occurredAt: new Date() },
+    { auditMetadata: { actor: 'spoofed' } },
+  ];
+
+  for (const overrides of invalidCases) {
+    await assert.rejects(
+      registerMember(validInput(actor.sessionToken, overrides)),
+      (error) => error instanceof AppError && error.code === 'INVALID_INPUT',
+    );
+    await assertNoRegistrationWrites();
+  }
+});
+
+test('rejects oversized photo URLs before any registration write', async () => {
+  const actor = await createStaffSession();
+  const oversizedPhotoUrl = `https://example.test/${'x'.repeat(2048)}`;
+
+  await assert.rejects(
+    registerMember(validInput(actor.sessionToken, { photoUrl: oversizedPhotoUrl })),
+    (error) => error instanceof AppError
+      && error.code === 'INVALID_INPUT'
+      && error.statusCode === 400,
+  );
+  await assertNoRegistrationWrites();
+});
+
+test('formats Member IDs beyond four digits and keeps Counter sequence aligned', async () => {
+  const actor = await createStaffSession();
+  await Counter.updateOne({ key: 'memberId' }, { $set: { sequence: 9_999 } });
+  const response = await registerMember(validInput(actor.sessionToken));
+  const member = await Member.findOne({ memberId: 'GYM-10000' }).lean();
+  const counter = await Counter.findOne({ key: 'memberId' }).lean();
+
+  assert.equal(response.member.memberId, 'GYM-10000');
+  assert.equal(member.memberSequence, 10_000);
+  assert.equal(counter.sequence, 10_000);
+});
+
+test('rolls back every write stage and permits retry after an aborted attempt', async () => {
+  const actor = await createStaffSession();
+  const input = validInput(actor.sessionToken);
+
+  for (const stage of ['Counter', 'Member', 'Payment', 'MemberAuditEvent', 'MemberIdempotency']) {
+    await assert.rejects(
+      injectFailureAfterWrite(stage, () => registerMember(input)),
+      new RegExp(`Injected failure after ${stage}`),
+    );
+    await assertNoRegistrationWrites();
+  }
+
+  const response = await registerMember(input);
+  assert.equal(response.member.memberId, 'GYM-0001');
+  assert.equal(await Member.countDocuments({}), 1);
+  assert.equal(await Payment.countDocuments({}), 1);
+  assert.equal(await MemberAuditEvent.countDocuments({}), 1);
+  assert.equal(await MemberIdempotency.countDocuments({}), 1);
+  assert.equal((await Counter.findOne({ key: 'memberId' }).lean()).sequence, 1);
+});
+
+test('replays identical requests without duplicate business writes', async () => {
+  const actor = await createStaffSession();
+  const input = validInput(actor.sessionToken, {
+    idempotencyKey: randomUUID().toUpperCase(),
+  });
+  const first = await registerMember(input);
+  const replay = await registerMember({
+    method: input.method,
+    amountCents: input.amountCents,
+    joinDate: input.joinDate,
+    plan: input.plan,
+    phone: input.phone,
+    fullName: input.fullName,
+    idempotencyKey: input.idempotencyKey.toLowerCase(),
+    actorSessionToken: input.actorSessionToken,
+  });
+  const record = await MemberIdempotency.findOne({ operation: 'member.register' }).lean();
+
+  assert.deepEqual(replay, first);
+  assert.equal(record.keyHash, createHash('sha256')
+    .update(input.idempotencyKey.toLowerCase(), 'utf8')
+    .digest('hex'));
+  assert.equal(await Member.countDocuments({}), 1);
+  assert.equal(await Payment.countDocuments({}), 1);
+  assert.equal(await MemberAuditEvent.countDocuments({}), 1);
+  assert.equal(await MemberIdempotency.countDocuments({}), 1);
+  assert.equal((await Counter.findOne({ key: 'memberId' }).lean()).sequence, 1);
+});
+
+test('rejects changed input and preserves omitted versus null/default fingerprint distinctions', async () => {
+  const actor = await createStaffSession();
+  const input = validInput(actor.sessionToken, { idempotencyKey: randomUUID() });
+  delete input.method;
+  await registerMember(input);
+
+  for (const changed of [
+    { amountCents: 90_000, plan: 'yearly' },
+    { photoUrl: null },
+    { method: 'cash' },
+  ]) {
+    await assert.rejects(
+      registerMember({ ...input, ...changed }),
+      (error) => error instanceof AppError
+        && error.code === 'IDEMPOTENCY_CONFLICT'
+        && error.statusCode === 409,
+    );
+  }
+  assert.equal(await Member.countDocuments({}), 1);
+  assert.equal(await Payment.countDocuments({}), 1);
+  assert.equal(await MemberAuditEvent.countDocuments({}), 1);
+  assert.equal(await MemberIdempotency.countDocuments({}), 1);
+  assert.equal((await Counter.findOne({ key: 'memberId' }).lean()).sequence, 1);
+});
+
+test('scopes idempotency records to the authenticated actor', async () => {
+  const owner = await createStaffSession({ role: 'owner' });
+  const receptionist = await createStaffSession({ role: 'receptionist' });
+  const sharedKey = randomUUID();
+
+  const ownerResponse = await registerMember(validInput(owner.sessionToken, {
+    idempotencyKey: sharedKey,
+    phone: '0911111111',
+  }));
+  const receptionistResponse = await registerMember(validInput(receptionist.sessionToken, {
+    idempotencyKey: sharedKey,
+    phone: '0922222222',
+  }));
+
+  assert.notEqual(ownerResponse.member.memberId, receptionistResponse.member.memberId);
+  assert.equal(await Member.countDocuments({}), 2);
+  assert.equal(await MemberIdempotency.countDocuments({}), 2);
+  assert.equal((await Counter.findOne({ key: 'memberId' }).lean()).sequence, 2);
+});
+
+test('concurrent same-key registrations produce one write set and consistent replay', async () => {
+  const actor = await createStaffSession();
+  const input = validInput(actor.sessionToken);
+  const [first, second] = await Promise.all([
+    registerMember(input),
+    registerMember({ ...input }),
+  ]);
+
+  assert.deepEqual(first, second);
+  assert.equal(await Member.countDocuments({}), 1);
+  assert.equal(await Payment.countDocuments({}), 1);
+  assert.equal(await MemberAuditEvent.countDocuments({}), 1);
+  assert.equal(await MemberIdempotency.countDocuments({}), 1);
+  assert.equal((await Counter.findOne({ key: 'memberId' }).lean()).sequence, 1);
+});
+
+test('duplicate-key recovery fallback logs diagnostics without sensitive values', async () => {
+  const actor = await createStaffSession();
+  const input = validInput(actor.sessionToken);
+  const sentinels = {
+    keyHash: 'SENTINEL_KEY_HASH_4f9c',
+    requestFingerprint: 'SENTINEL_FINGERPRINT_8a21',
+    idempotencyKey: 'SENTINEL_RAW_IDEMPOTENCY_KEY',
+    sessionToken: 'SENTINEL_SESSION_TOKEN',
+  };
+  const duplicateError = Object.assign(
+    new Error(`E11000 duplicate key ${sentinels.keyHash}`),
+    {
+      name: 'MongoServerError',
+      code: 11000,
+      keyPattern: { operation: 1, actorStaffId: 1, keyHash: 1 },
+      keyValue: {
+        operation: 'member.register',
+        actorStaffId: new mongoose.Types.ObjectId(),
+        keyHash: sentinels.keyHash,
+      },
+      requestFingerprint: sentinels.requestFingerprint,
+      idempotencyKey: sentinels.idempotencyKey,
+      sessionToken: sentinels.sessionToken,
+    },
+  );
+  const originalCreate = MemberIdempotency.create;
+  MemberIdempotency.create = async () => {
+    throw duplicateError;
+  };
+
+  let surfacedError;
+  try {
+    await registerMember(input);
+  } catch (error) {
+    surfacedError = error;
+  } finally {
+    MemberIdempotency.create = originalCreate;
+  }
+  assert.equal(surfacedError, duplicateError);
+  await assertNoRegistrationWrites();
+
+  const serializedLogs = [];
+  const destination = new Writable({
+    write(chunk, _encoding, callback) {
+      serializedLogs.push(chunk.toString());
+      callback();
+    },
+  });
+  const logger = createLogger({ logLevel: 'error' }, destination);
+  const errorHandler = createErrorHandler(logger);
+  const response = {
+    headersSent: false,
+    setHeader() {},
+    status(statusCode) {
+      this.statusCode = statusCode;
+      return this;
+    },
+    json(body) {
+      this.body = body;
+      return this;
+    },
+  };
+  errorHandler(
+    surfacedError,
+    { path: '/api/members', requestId: 'safe-request-id', method: 'POST' },
+    response,
+    () => {},
+  );
+  await new Promise((resolve, reject) => {
+    logger.flush((error) => (error ? reject(error) : resolve()));
+  });
+
+  const log = serializedLogs.map((entry) => JSON.parse(entry)).at(0);
+  assert.ok(log);
+  const serialized = JSON.stringify(log);
+  for (const secret of Object.values(sentinels)) {
+    assert.equal(serialized.includes(secret), false);
+  }
+  assert.equal(log.err.name, 'MongoServerError');
+  assert.equal(log.err.code, 11000);
+  assert.equal(log.err.keyValue.operation, 'member.register');
+  assert.equal(response.statusCode, 503);
+});
+
+test('Owner and Receptionist can read Member records and payment history through fenced sessions', async () => {
+  const owner = await createStaffSession({ role: 'owner' });
+  const member = await registerMember(validInput(owner.sessionToken));
+  const receptionist = await createStaffSession({ role: 'receptionist' });
+
+  for (const actor of [owner, receptionist]) {
+    const result = await getMember({
+      actorSessionToken: actor.sessionToken,
+      memberId: member.member.memberId,
+    });
+    const payments = await getMemberPayments({
+      actorSessionToken: actor.sessionToken,
+      memberId: member.member.memberId,
+    });
+    const list = await listMembers({ actorSessionToken: actor.sessionToken });
+
+    assert.equal(result.memberId, member.member.memberId);
+    assert.equal(payments.member.memberId, member.member.memberId);
+    assert.equal(payments.payments.length, 1);
+    assert.equal(list.members[0].memberId, member.member.memberId);
+  }
+  assert.equal((await Session.findOne({ staffId: receptionist.staff._id }).lean()).authorizationFence, 3);
+});
+
+test('read operations reject invalid, expired, revoked, deactivated, and unauthorized sessions', async () => {
+  const owner = await createStaffSession();
+  const member = await registerMember(validInput(owner.sessionToken));
+  const expired = await createStaffSession({ expired: true });
+  const revoked = await createStaffSession({ revoked: true });
+  const deactivated = await createStaffSession({ status: 'deactivated' });
+  const unauthorizedToken = await createStaffWithUnsupportedRole();
+
+  await assert.rejects(
+    getMember({ actorSessionToken: 'invalid-token', memberId: member.member.memberId }),
+    (error) => error.code === 'SESSION_INVALID',
+  );
+  await assert.rejects(
+    listMembers({ actorSessionToken: expired.sessionToken }),
+    (error) => error.code === 'SESSION_INVALID',
+  );
+  await assert.rejects(
+    getMemberPayments({ actorSessionToken: revoked.sessionToken, memberId: member.member.memberId }),
+    (error) => error.code === 'SESSION_INVALID',
+  );
+  await assert.rejects(
+    getMember({ actorSessionToken: deactivated.sessionToken, memberId: member.member.memberId }),
+    (error) => error.code === 'SESSION_INVALID',
+  );
+  await assert.rejects(
+    listMembers({ actorSessionToken: unauthorizedToken }),
+    (error) => error.code === 'NOT_AUTHORIZED',
+  );
+});
+
+test('Member and Payment reads return only explicit allowlisted DTO fields', async () => {
+  const owner = await createStaffSession();
+  const registered = await registerMember(validInput(owner.sessionToken));
+  const member = await getMember({
+    actorSessionToken: owner.sessionToken,
+    memberId: registered.member.memberId,
+  });
+  const paymentResult = await getMemberPayments({
+    actorSessionToken: owner.sessionToken,
+    memberId: registered.member.memberId,
+  });
+
+  assert.deepEqual(Object.keys(member).sort(), [
+    'address',
+    'balanceDueCents',
+    'emergencyContact',
+    'expiryDate',
+    'fullName',
+    'historicalUnpaidDebtCents',
+    'isArchived',
+    'joinDate',
+    'memberId',
+    'memberVersion',
+    'phone',
+    'photoUrl',
+    'plan',
+  ].sort());
+  assert.equal('memberSequence' in member, false);
+  assert.equal('normalizedPhone' in member, false);
+  assert.equal('passwordHash' in member, false);
+  assert.deepEqual(Object.keys(paymentResult.payments[0]).sort(), [
+    'amountCents',
+    'balanceDueCents',
+    'coversUntil',
+    'createdAt',
+    'id',
+    'isInstallment',
+    'isPartial',
+    'method',
+    'priorUnpaidPreservedCents',
+  ].sort());
+  assert.equal('member' in paymentResult.payments[0], false);
+  assert.equal('balanceTrackedOnMember' in paymentResult.payments[0], false);
+});
+
+test('Member lookup supports public and database identifiers and preserves archived visibility', async () => {
+  const owner = await createStaffSession();
+  const active = await createMemberFixture(1);
+  const archived = await createMemberFixture(2, { isArchived: true });
+
+  assert.equal((await getMember({
+    actorSessionToken: owner.sessionToken,
+    memberId: active.memberId,
+  })).memberId, active.memberId);
+  assert.equal((await getMember({
+    actorSessionToken: owner.sessionToken,
+    memberId: archived._id.toString(),
+  })).isArchived, true);
+
+  const activeList = await listMembers({ actorSessionToken: owner.sessionToken });
+  const archivedList = await listMembers({
+    actorSessionToken: owner.sessionToken,
+    isArchived: true,
+  });
+  assert.deepEqual(activeList.members.map((item) => item.memberId), [active.memberId]);
+  assert.deepEqual(archivedList.members.map((item) => item.memberId), [archived.memberId]);
+});
+
+test('Member search uses indexed prefixes rather than substring matching', async () => {
+  const owner = await createStaffSession();
+  await createMemberFixture(1);
+  const second = await createMemberFixture(2);
+  await createMemberFixture(3);
+
+  const byMemberId = await listMembers({
+    actorSessionToken: owner.sessionToken,
+    search: 'gym-0002',
+  });
+  const byPhone = await listMembers({
+    actorSessionToken: owner.sessionToken,
+    search: '0900000002',
+  });
+  const substring = await listMembers({
+    actorSessionToken: owner.sessionToken,
+    search: '00000002',
+  });
+  assert.deepEqual(byMemberId.members.map((item) => item.memberId), [second.memberId]);
+  assert.deepEqual(byPhone.members.map((item) => item.memberId), [second.memberId]);
+  assert.deepEqual(substring.members, []);
+});
+
+test('member cursor validates version, direction, sequence, checksum, and filter binding', async () => {
+  const owner = await createStaffSession();
+  await createMemberFixture(1);
+  await createMemberFixture(2);
+  const firstPage = await listMembers({
+    actorSessionToken: owner.sessionToken,
+    limit: 1,
+  });
+  const cursor = decodeCursor(firstPage.nextCursor);
+  assert.equal(cursor.version, 1);
+  assert.equal(cursor.direction, 'forward');
+  assert.equal(Number.isSafeInteger(cursor.lastSequence), true);
+  assert.equal(cursor.filterHash.length, 64);
+
+  const tampered = { ...cursor, lastSequence: cursor.lastSequence + 1 };
+  await assert.rejects(
+    listMembers({ actorSessionToken: owner.sessionToken, limit: 1, cursor: encodeCursor(tampered) }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+
+  for (const invalidField of [
+    { ...cursor, version: 2 },
+    { ...cursor, direction: 'sideways' },
+    { ...cursor, lastSequence: -1 },
+  ]) {
+    const fields = {
+      version: invalidField.version,
+      direction: invalidField.direction,
+      lastSequence: invalidField.lastSequence,
+      filterHash: invalidField.filterHash,
+    };
+    const malformed = {
+      ...fields,
+      checksum: createHash('sha256').update(canonicalizeJson(fields), 'utf8').digest('hex'),
+    };
+    await assert.rejects(
+      listMembers({
+        actorSessionToken: owner.sessionToken,
+        limit: 1,
+        cursor: encodeCursor(malformed),
+      }),
+      (error) => error.code === 'INVALID_INPUT',
+    );
+  }
+
+  await assert.rejects(
+    listMembers({
+      actorSessionToken: owner.sessionToken,
+      limit: 1,
+      search: 'GYM-',
+      cursor: firstPage.nextCursor,
+    }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+  await assert.rejects(
+    listMembers({ actorSessionToken: owner.sessionToken, cursor: 'not-a-cursor' }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+});
+
+test('member keyset pagination enforces page boundaries and supports backward ordering', async () => {
+  const owner = await createStaffSession();
+  for (let sequence = 1; sequence <= 27; sequence += 1) {
+    await createMemberFixture(sequence, { plan: sequence === 27 ? 'yearly' : 'monthly' });
+  }
+
+  const firstPage = await listMembers({ actorSessionToken: owner.sessionToken });
+  assert.equal(firstPage.pageSize, 25);
+  assert.equal(firstPage.members.length, 25);
+  assert.deepEqual(
+    firstPage.members.map((item) => item.memberId),
+    Array.from({ length: 25 }, (_, index) => `GYM-${String(index + 1).padStart(4, '0')}`),
+  );
+  assert.equal(firstPage.previousCursor, null);
+  assert.ok(firstPage.nextCursor);
+
+  const secondPage = await listMembers({
+    actorSessionToken: owner.sessionToken,
+    cursor: firstPage.nextCursor,
+  });
+  assert.deepEqual(secondPage.members.map((item) => item.memberId), ['GYM-0026', 'GYM-0027']);
+  assert.equal(secondPage.nextCursor, null);
+  assert.ok(secondPage.previousCursor);
+
+  const returnedFirstPage = await listMembers({
+    actorSessionToken: owner.sessionToken,
+    cursor: secondPage.previousCursor,
+  });
+  assert.deepEqual(returnedFirstPage.members, firstPage.members);
+  assert.equal(returnedFirstPage.nextCursor !== null, true);
+
+  const maxPage = await listMembers({ actorSessionToken: owner.sessionToken, limit: 100 });
+  assert.equal(maxPage.members.length, 27);
+  assert.equal(maxPage.nextCursor, null);
+  await assert.rejects(
+    listMembers({ actorSessionToken: owner.sessionToken, limit: 0 }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+  await assert.rejects(
+    listMembers({ actorSessionToken: owner.sessionToken, limit: 101 }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+});
+
+test('Member payment history is scoped to its owner and ordered newest first', async () => {
+  const owner = await createStaffSession();
+  const firstMember = await createMemberFixture(1);
+  const secondMember = await createMemberFixture(2);
+  const oldestId = new mongoose.Types.ObjectId('000000000000000000000001');
+  const newestId = new mongoose.Types.ObjectId('000000000000000000000002');
+  await Payment.collection.insertMany([
+    {
+      _id: oldestId,
+      member: firstMember._id,
+      amountCents: 80_000,
+      method: 'cash',
+      coversUntil: '2026-02-01',
+      isPartial: false,
+      balanceDueCents: 0,
+      isInstallment: false,
+      priorUnpaidPreservedCents: 0,
+      balanceTrackedOnMember: true,
+      createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    },
+    {
+      _id: newestId,
+      member: firstMember._id,
+      amountCents: 20_000,
+      method: 'mobile_money',
+      coversUntil: '2026-03-01',
+      isPartial: true,
+      balanceDueCents: 60_000,
+      isInstallment: true,
+      priorUnpaidPreservedCents: 0,
+      balanceTrackedOnMember: true,
+      createdAt: new Date('2026-02-01T00:00:00.000Z'),
+    },
+    {
+      _id: new mongoose.Types.ObjectId(),
+      member: secondMember._id,
+      amountCents: 80_000,
+      method: 'cash',
+      coversUntil: '2026-02-01',
+      isPartial: false,
+      balanceDueCents: 0,
+      isInstallment: false,
+      priorUnpaidPreservedCents: 0,
+      balanceTrackedOnMember: true,
+      createdAt: new Date('2026-03-01T00:00:00.000Z'),
+    },
+  ]);
+
+  const history = await getMemberPayments({
+    actorSessionToken: owner.sessionToken,
+    memberId: firstMember.memberId,
+  });
+  assert.equal(history.member.memberId, firstMember.memberId);
+  assert.deepEqual(history.payments.map((payment) => payment.id), [
+    newestId.toString(),
+    oldestId.toString(),
+  ]);
+});
+
+test('Member reads do not mutate Member, Payment, Counter, audit, or idempotency records', async () => {
+  const owner = await createStaffSession();
+  const registered = await registerMember(validInput(owner.sessionToken));
+  const collections = [
+    Member,
+    Payment,
+    Counter,
+    MemberAuditEvent,
+    MemberIdempotency,
+  ];
+  const snapshot = async () => Promise.all(collections.map(async (model) => (
+    JSON.stringify(await model.collection.find({}).sort({ _id: 1 }).toArray())
+  )));
+  const before = await snapshot();
+
+  await getMember({
+    actorSessionToken: owner.sessionToken,
+    memberId: registered.member.memberId,
+  });
+  await listMembers({ actorSessionToken: owner.sessionToken });
+  await getMemberPayments({
+    actorSessionToken: owner.sessionToken,
+    memberId: registered.member.memberId,
+  });
+
+  assert.deepEqual(await snapshot(), before);
+});
+
+test('Owner and Receptionist can update Member contact information', async () => {
+  for (const role of ['owner', 'receptionist']) {
+    const actor = await createStaffSession({ role });
+    const member = await createMemberFixture(role === 'owner' ? 1 : 2);
+    const response = await updateMemberContact({
+      actorSessionToken: actor.sessionToken,
+      memberId: member.memberId,
+      fullName: `  Updated ${role}  `,
+      address: '  New address  ',
+    });
+    assert.equal(response.fullName, `Updated ${role}`);
+    assert.equal(response.address, 'New address');
+  }
+});
+
+test('contact updates reject invalid, expired, revoked, and deactivated sessions', async () => {
+  const member = await createMemberFixture(1);
+  const expired = await createStaffSession({ expired: true });
+  const revoked = await createStaffSession({ revoked: true });
+  const deactivated = await createStaffSession({ status: 'deactivated' });
+
+  for (const sessionToken of [
+    'invalid-token',
+    expired.sessionToken,
+    revoked.sessionToken,
+    deactivated.sessionToken,
+  ]) {
+    await assert.rejects(
+      updateMemberContact({
+        actorSessionToken: sessionToken,
+        memberId: member.memberId,
+        fullName: 'Changed',
+      }),
+      (error) => error.code === 'SESSION_INVALID',
+    );
+  }
+  assert.equal((await Member.findById(member._id).lean()).fullName, 'Member 1');
+});
+
+test('contact updates reject unsupported roles and caller-supplied actor information', async () => {
+  const owner = await createStaffSession();
+  const unsupportedToken = await createStaffWithUnsupportedRole();
+  const member = await createMemberFixture(1);
+
+  await assert.rejects(
+    updateMemberContact({
+      actorSessionToken: unsupportedToken,
+      memberId: member.memberId,
+      fullName: 'Changed',
+    }),
+    (error) => error.code === 'NOT_AUTHORIZED',
+  );
+  await assert.rejects(
+    updateMemberContact({
+      actorSessionToken: owner.sessionToken,
+      memberId: member.memberId,
+      actorStaffId: new mongoose.Types.ObjectId(),
+      role: 'owner',
+      fullName: 'Changed',
+    }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+});
+
+test('contact updates reject invalid phone, name, and unsupported email inputs', async () => {
+  const owner = await createStaffSession();
+  const member = await createMemberFixture(1);
+
+  await assert.rejects(
+    updateMemberContact({
+      actorSessionToken: owner.sessionToken,
+      memberId: member.memberId,
+      phone: '123',
+    }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+  await assert.rejects(
+    updateMemberContact({
+      actorSessionToken: owner.sessionToken,
+      memberId: member.memberId,
+      fullName: ' ',
+    }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+  await assert.rejects(
+    updateMemberContact({
+      actorSessionToken: owner.sessionToken,
+      memberId: member.memberId,
+      email: 'member@example.com',
+    }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+});
+
+test('caller-supplied normalizedPhone and protected fields are rejected', async () => {
+  const owner = await createStaffSession();
+  const member = await createMemberFixture(1);
+
+  for (const override of [
+    { normalizedPhone: '0912345678' },
+    { __v: 99 },
+    { plan: 'yearly' },
+    { expiryDate: '2099-01-01' },
+    { balanceDueCents: 0 },
+    { isArchived: true },
+    { memberSequence: 999 },
+  ]) {
+    await assert.rejects(
+      updateMemberContact({
+        actorSessionToken: owner.sessionToken,
+        memberId: member.memberId,
+        ...override,
+      }),
+      (error) => error.code === 'INVALID_INPUT',
+    );
+  }
+});
+
+test('contact updates reject unknown fields, accessors, symbols, and invalid shapes', async () => {
+  const owner = await createStaffSession();
+  const member = await createMemberFixture(1);
+
+  await assert.rejects(
+    updateMemberContact({
+      actorSessionToken: owner.sessionToken,
+      memberId: member.memberId,
+      unknown: true,
+    }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+
+  const accessorInput = {
+    actorSessionToken: owner.sessionToken,
+    memberId: member.memberId,
+  };
+  Object.defineProperty(accessorInput, 'fullName', {
+    enumerable: true,
+    get() {
+      return 'Getter';
+    },
+  });
+  await assert.rejects(
+    updateMemberContact(accessorInput),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+
+  const symbolInput = {
+    actorSessionToken: owner.sessionToken,
+    memberId: member.memberId,
+  };
+  symbolInput[Symbol('unexpected')] = true;
+  await assert.rejects(
+    updateMemberContact(symbolInput),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+
+  await assert.rejects(
+    updateMemberContact([]),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+  await assert.rejects(
+    updateMemberContact(Object.create({ actorSessionToken: owner.sessionToken })),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+});
+
+test('phone normalization is derived for Ethiopian phone formats', async () => {
+  const owner = await createStaffSession();
+  const member = await createMemberFixture(1);
+  for (const phone of ['+251 911 234 567', '00251911234567', '0911234567']) {
+    await assert.doesNotReject(
+      updateMemberContact({
+        actorSessionToken: owner.sessionToken,
+        memberId: member.memberId,
+        phone,
+      }),
+    );
+  }
+  const stored = await Member.findById(member._id).lean();
+  assert.equal(stored.phone, '0911234567');
+  assert.equal(stored.normalizedPhone, '0911234567');
+});
+
+test('genuine contact changes create exactly one correct audit event', async () => {
+  const owner = await createStaffSession();
+  const member = await createMemberFixture(1);
+  const beforeVersion = member.__v;
+
+  const result = await updateMemberContact({
+    actorSessionToken: owner.sessionToken,
+    memberId: member.memberId,
+    fullName: 'Changed Name',
+    phone: '+251911234567',
+  });
+  assert.equal(result.memberVersion, beforeVersion + 1);
+
+  const events = await MemberAuditEvent.find({ member: member._id }).lean();
+  assert.equal(events.length, 1);
+  assert.equal(events[0].action, 'member.contact_updated');
+  assert.equal(events[0].actorStaffId.toString(), owner.staff._id.toString());
+  assert.equal(events[0].actorSnapshot.role, 'owner');
+  assert.equal(events[0].memberVersionBefore, beforeVersion);
+  assert.equal(events[0].memberVersionAfter, beforeVersion + 1);
+  assert.equal(events[0].before.contact.fullName, 'Member 1');
+  assert.equal(events[0].before.contact.phone, member.phone);
+  assert.equal(events[0].after.contact.fullName, 'Changed Name');
+  assert.equal(events[0].after.contact.phone, '0911234567');
+  assert.ok(events[0].occurredAt instanceof Date);
+});
+
+test('no-op contact updates do not modify the Member or create audit events', async () => {
+  const owner = await createStaffSession();
+  const member = await createMemberFixture(1);
+  const storedBefore = await Member.findById(member._id).lean();
+
+  const result = await updateMemberContact({
+    actorSessionToken: owner.sessionToken,
+    memberId: member.memberId,
+    fullName: 'Member 1',
+    phone: member.phone,
+  });
+  assert.equal(result.memberVersion, storedBefore.__v);
+  assert.equal((await Member.findById(member._id).lean()).__v, storedBefore.__v);
+  assert.equal(await MemberAuditEvent.countDocuments({ member: member._id }), 0);
+});
+
+test('concurrent Member modification produces a conflict', async () => {
+  const owner = await createStaffSession();
+  const member = await createMemberFixture(1);
+
+  const originalUpdateOne = Member.updateOne;
+  Member.updateOne = async () => ({ matchedCount: 0 });
+  try {
+    await assert.rejects(
+      updateMemberContact({
+        actorSessionToken: owner.sessionToken,
+        memberId: member.memberId,
+        fullName: 'Stale update',
+      }),
+      (error) => error.code === 'CONCURRENT_MODIFICATION',
+    );
+  } finally {
+    Member.updateOne = originalUpdateOne;
+  }
+  const stored = await Member.findById(member._id).lean();
+  assert.equal(stored.fullName, 'Member 1');
+  assert.equal(await MemberAuditEvent.countDocuments({ member: member._id }), 0);
+});
+
+test('audit creation failure rolls back the Member contact update', async () => {
+  const owner = await createStaffSession();
+  const member = await createMemberFixture(1);
+  const originalCreate = MemberAuditEvent.create;
+  MemberAuditEvent.create = async () => {
+    throw new Error('Injected audit failure');
+  };
+
+  try {
+    await assert.rejects(
+      updateMemberContact({
+        actorSessionToken: owner.sessionToken,
+        memberId: member.memberId,
+        fullName: 'Should Roll Back',
+      }),
+      /Injected audit failure/,
+    );
+  } finally {
+    MemberAuditEvent.create = originalCreate;
+  }
+
+  const stored = await Member.findById(member._id).lean();
+  assert.equal(stored.fullName, 'Member 1');
+  assert.equal(stored.__v, 0);
+  assert.equal(await MemberAuditEvent.countDocuments({ member: member._id }), 0);
+});
+
+test('Member not found returns the established not-found error', async () => {
+  const owner = await createStaffSession();
+  await assert.rejects(
+    updateMemberContact({
+      actorSessionToken: owner.sessionToken,
+      memberId: 'GYM-9999',
+      fullName: 'Missing',
+    }),
+    (error) => error instanceof AppError
+      && error.statusCode === 404
+      && error.code === 'MEMBER_NOT_FOUND',
+  );
+});
+
+test('contact updates leave membership, financial, archive, freeze, and sequence fields unchanged', async () => {
+  const owner = await createStaffSession();
+  const member = await createMemberFixture(1, { isArchived: true });
+  const before = await Member.findById(member._id).lean();
+
+  await updateMemberContact({
+    actorSessionToken: owner.sessionToken,
+    memberId: member.memberId,
+    emergencyContact: '  0911000000  ',
+  });
+
+  const after = await Member.findById(member._id).lean();
+  for (const field of [
+    'memberSequence',
+    'memberId',
+    'plan',
+    'joinDate',
+    'expiryDate',
+    'balanceDueCents',
+    'balanceVersion',
+    'historicalUnpaidDebtCents',
+    'isArchived',
+    'freezeState',
+    'freezeHistory',
+  ]) {
+    assert.deepEqual(after[field], before[field]);
+  }
+  assert.equal(after.emergencyContact, '0911000000');
+});

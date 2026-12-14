@@ -129,9 +129,11 @@ function mutation(agent, method, path, csrfToken, body) {
 }
 
 async function createMember(overrides = {}) {
-  const suffix = String(await Member.countDocuments({}) + 1).padStart(4, '0');
+  const memberSequence = await Member.countDocuments({}) + 1;
+  const suffix = String(memberSequence).padStart(4, '0');
   const phone = `092345${suffix}`;
   return Member.create({
+    memberSequence,
     memberId: `GYM-${suffix}`,
     fullName: `Locker Member ${suffix}`,
     phone,

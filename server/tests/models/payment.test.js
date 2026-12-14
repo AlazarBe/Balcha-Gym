@@ -29,6 +29,7 @@ test.beforeEach(async () => {
 
 function validMember(overrides = {}) {
   return {
+    memberSequence: 1,
     memberId: 'GYM-0001',
     fullName: 'Abel Tesfaye',
     phone: '0911111111',

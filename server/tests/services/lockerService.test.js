@@ -80,6 +80,7 @@ async function createMember(overrides = {}) {
   const phoneSuffix = String(nextMember).padStart(7, '0');
   nextMember += 1;
   return Member.create({
+    memberSequence: nextMember - 1,
     memberId: `GYM-${suffix}`,
     fullName: `Member ${suffix}`,
     phone: `092${phoneSuffix}`,

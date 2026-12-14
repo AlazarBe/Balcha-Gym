@@ -148,6 +148,13 @@ const historicalDebtSchema = new Schema({
 historicalDebtSchema.path('unpaidAmountCents').castFunction(castJavaScriptNumber);
 
 const memberSchema = new Schema({
+  memberSequence: {
+    type: Number,
+    required: true,
+    immutable: true,
+    min: 0,
+    validate: Number.isSafeInteger,
+  },
   memberId: {
     type: String,
     required: true,
@@ -243,8 +250,61 @@ const memberSchema = new Schema({
   optimisticConcurrency: true,
 });
 
+memberSchema.path('memberSequence').castFunction(castJavaScriptNumber);
 memberSchema.path('balanceDueCents').castFunction(castJavaScriptNumber);
 memberSchema.path('historicalUnpaidDebtCents').castFunction(castJavaScriptNumber);
+
+async function preserveMemberSequenceOnReplacement() {
+  const replacement = this.getUpdate();
+  if (!replacement || Array.isArray(replacement)) {
+    throw new mongoose.Error('Member replacement must preserve memberSequence.');
+  }
+
+  const query = this.model
+    .find(this.getFilter())
+    .select('memberSequence');
+  if (this.getOptions().session) {
+    query.session(this.getOptions().session);
+  }
+  if (this.getOptions().collation) {
+    query.collation(this.getOptions().collation);
+  }
+  const existingMembers = await query.lean();
+
+  if (this.getOptions().upsert) {
+    throw new mongoose.Error(
+      'Member replacement upsert is not supported; create Members through Member.create().',
+    );
+  }
+  if (existingMembers.length === 0) {
+    this.setQuery({
+      $and: [
+        this.getFilter(),
+        { _id: { $in: [] } },
+      ],
+    });
+    return;
+  }
+
+  const existingSequences = new Set(existingMembers.map((member) => member.memberSequence));
+  if (
+    existingSequences.size !== 1
+    || !Object.prototype.hasOwnProperty.call(replacement, 'memberSequence')
+    || replacement.memberSequence !== existingMembers[0].memberSequence
+  ) {
+    throw new mongoose.Error('Member replacement cannot change or omit memberSequence.');
+  }
+
+  this.setQuery({
+    $and: [
+      this.getFilter(),
+      { memberSequence: existingMembers[0].memberSequence },
+    ],
+  });
+}
+
+memberSchema.pre('replaceOne', preserveMemberSequenceOnReplacement);
+memberSchema.pre('findOneAndReplace', preserveMemberSequenceOnReplacement);
 
 memberSchema.pre('validate', function normalizeMemberFields() {
   const normalizedPhone = normalizeEthiopianPhone(this.phone);
@@ -284,6 +344,19 @@ memberSchema.pre('validate', function normalizeMemberFields() {
 });
 
 memberSchema.index({ memberId: 1 }, { unique: true, name: 'uniq_member_id' });
+memberSchema.index({ memberSequence: 1 }, { unique: true, name: 'uniq_member_sequence' });
+memberSchema.index(
+  { isArchived: 1, memberSequence: 1 },
+  { name: 'members_by_archive_sequence' },
+);
+memberSchema.index(
+  { plan: 1, memberSequence: 1 },
+  { name: 'members_by_plan_sequence' },
+);
+memberSchema.index(
+  { isArchived: 1, plan: 1, memberSequence: 1 },
+  { name: 'members_by_archive_plan_sequence' },
+);
 memberSchema.index({ normalizedPhone: 1 }, { unique: true, name: 'uniq_member_normalized_phone' });
 memberSchema.index({ plan: 1, isArchived: 1 }, { name: 'members_plan_archive' });
 memberSchema.index({ expiryDate: 1, isArchived: 1 }, { name: 'members_expiry_archive' });

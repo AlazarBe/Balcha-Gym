@@ -31,6 +31,7 @@ function validMember(overrides = {}) {
   const phone = `09${String(11111110 + nextMember).slice(-8)}`;
   nextMember += 1;
   return {
+    memberSequence: nextMember - 1,
     memberId: `GYM-${suffix}`,
     fullName: 'Abel Tesfaye',
     phone,
