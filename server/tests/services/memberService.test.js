@@ -19,6 +19,7 @@ import {
   getMemberPayments,
   listMembers,
   registerMember,
+  renewMember,
   updateMemberContact,
 } from '../../src/services/memberService.js';
 import { AppError } from '../../src/errors/AppError.js';
@@ -73,7 +74,8 @@ function validInput(actorSessionToken, overrides = {}) {
   };
 }
 
-async function createMemberFixture(sequence, { isArchived = false, plan = 'monthly' } = {}) {
+async function createMemberFixture(sequence, options = {}) {
+  const { isArchived = false, plan = 'monthly' } = options;
   const member = {
     memberSequence: sequence,
     memberId: `GYM-${String(sequence).padStart(4, '0')}`,
@@ -87,17 +89,70 @@ async function createMemberFixture(sequence, { isArchived = false, plan = 'month
     historicalUnpaidDebtCents: 0,
     isArchived,
   };
+  Object.assign(member, options);
   if (isArchived) {
-    member.archivedAt = new Date('2026-06-01T00:00:00.000Z');
-    member.archiveDateKey = '2026-06-01';
-    member.archiveReason = 'Test archive';
-    member.archivedBy = {
+    member.archivedAt ??= new Date('2026-06-01T00:00:00.000Z');
+    member.archiveDateKey ??= '2026-06-01';
+    member.archiveReason ??= 'Test archive';
+    member.archivedBy ??= {
       id: new mongoose.Types.ObjectId().toString(),
       name: 'Test Owner',
       role: 'owner',
     };
   }
   return Member.create(member);
+}
+
+function currentAddisDateOnly() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Addis_Ababa',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+  const fields = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${fields.year}-${fields.month}-${fields.day}`;
+}
+
+function shiftDateOnly(value, days) {
+  const [year, month, day] = value.split('-').map(Number);
+  const date = new Date(0);
+  date.setUTCHours(0, 0, 0, 0);
+  date.setUTCFullYear(year, month - 1, day + days);
+  return [
+    String(date.getUTCFullYear()).padStart(4, '0'),
+    String(date.getUTCMonth() + 1).padStart(2, '0'),
+    String(date.getUTCDate()).padStart(2, '0'),
+  ].join('-');
+}
+
+function addMonthsDateOnly(value, months) {
+  const [year, month, day] = value.split('-').map(Number);
+  const monthIndex = month - 1 + months;
+  const targetYear = year + Math.floor(monthIndex / 12);
+  const targetMonth = ((monthIndex % 12) + 12) % 12;
+  const lastDay = new Date(0);
+  lastDay.setUTCHours(0, 0, 0, 0);
+  lastDay.setUTCFullYear(targetYear, targetMonth + 1, 0);
+  const date = new Date(0);
+  date.setUTCHours(0, 0, 0, 0);
+  date.setUTCFullYear(targetYear, targetMonth, Math.min(day, lastDay.getUTCDate()));
+  return [
+    String(date.getUTCFullYear()).padStart(4, '0'),
+    String(date.getUTCMonth() + 1).padStart(2, '0'),
+    String(date.getUTCDate()).padStart(2, '0'),
+  ].join('-');
+}
+
+function renewInput(actorSessionToken, member, overrides = {}) {
+  return {
+    actorSessionToken,
+    idempotencyKey: randomUUID(),
+    memberId: member.memberId,
+    plan: 'monthly',
+    amountCents: 80_000,
+    ...overrides,
+  };
 }
 
 function decodeCursor(cursor) {
@@ -895,6 +950,537 @@ test('duplicate-key recovery fallback logs diagnostics without sensitive values'
   assert.equal(log.err.code, 11000);
   assert.equal(log.err.keyValue.operation, 'member.register');
   assert.equal(response.statusCode, 503);
+});
+
+test('Owner and Receptionist can renew, while invalid, expired, revoked, deactivated, and unsupported sessions are rejected', async () => {
+  for (const [index, role] of ['owner', 'receptionist'].entries()) {
+    const actor = await createStaffSession({ role });
+    const member = await createMemberFixture(100 + index, { expiryDate: '2030-01-01' });
+    const response = await renewMember(renewInput(actor.sessionToken, member));
+    const event = await MemberAuditEvent.findOne({ member: member._id }).lean();
+    assert.equal(response.member.memberId, member.memberId);
+    assert.equal(event.actorStaffId.toString(), actor.staff._id.toString());
+    assert.equal(event.actorSnapshot.role, role);
+    assert.equal(event.actorSnapshot.name, actor.staff.name);
+  }
+
+  const member = await createMemberFixture(50, { expiryDate: '2030-01-01' });
+  const expired = await createStaffSession({ expired: true });
+  const revoked = await createStaffSession({ revoked: true });
+  const deactivated = await createStaffSession({ status: 'deactivated' });
+  const unsupportedRoleToken = await createStaffWithUnsupportedRole();
+  for (const sessionToken of [
+    'not-a-session-token',
+    expired.sessionToken,
+    revoked.sessionToken,
+    deactivated.sessionToken,
+  ]) {
+    await assert.rejects(
+      renewMember(renewInput(sessionToken, member)),
+      (error) => error.code === 'SESSION_INVALID',
+    );
+  }
+  await assert.rejects(
+    renewMember(renewInput(unsupportedRoleToken, member)),
+    (error) => error.code === 'NOT_AUTHORIZED',
+  );
+  assert.equal(await Payment.countDocuments({}), 2);
+  assert.equal(await MemberAuditEvent.countDocuments({ action: 'member.renewed' }), 2);
+  assert.equal(await MemberIdempotency.countDocuments({ operation: 'member.renew' }), 2);
+});
+
+test('rejects archived and frozen Members but allows unresolved financial review', async () => {
+  const actor = await createStaffSession();
+  const archived = await createMemberFixture(1, { isArchived: true });
+  const frozen = await createMemberFixture(2, {
+    freezeState: {
+      frozenAt: new Date('2026-01-01T00:00:00.000Z'),
+      frozenDateKey: '2026-01-01',
+      reason: 'Test freeze',
+      frozenBy: {
+        id: actor.staff._id.toString(),
+        name: actor.staff.name,
+        role: actor.staff.role,
+      },
+      originalExpiryDate: '2026-01-01',
+    },
+  });
+  for (const [member, code] of [[archived, 'MEMBER_ARCHIVED'], [frozen, 'MEMBER_FROZEN']]) {
+    await assert.rejects(
+      renewMember(renewInput(actor.sessionToken, member)),
+      (error) => error instanceof AppError && error.code === code && error.statusCode === 409,
+    );
+  }
+
+  const underReview = await createMemberFixture(3, {
+    needsFinancialReview: true,
+    financialReviewReason: 'Unresolved test review',
+    expiryDate: '2030-01-01',
+  });
+  const response = await renewMember(renewInput(actor.sessionToken, underReview));
+  assert.equal(response.member.memberId, underReview.memberId);
+  assert.equal((await Member.findById(underReview._id).lean()).needsFinancialReview, true);
+  assert.equal(await Payment.countDocuments({}), 1);
+});
+
+test('rejects a legacy root isFrozen flag even when nullable freezeState is null', async () => {
+  const actor = await createStaffSession();
+  const member = await createMemberFixture(1, { expiryDate: '2030-01-01' });
+  await Member.collection.updateOne(
+    { _id: member._id },
+    { $set: { isFrozen: true } },
+  );
+
+  const stored = await Member.collection.findOne({ _id: member._id });
+  assert.equal(Member.schema.path('isFrozen'), undefined);
+  assert.equal(stored.freezeState, null);
+  assert.equal(stored.isFrozen, true);
+  await assert.rejects(
+    renewMember(renewInput(actor.sessionToken, member)),
+    (error) => error instanceof AppError
+      && error.code === 'MEMBER_FROZEN'
+      && error.statusCode === 409,
+  );
+  assert.equal(await Payment.countDocuments({ member: member._id }), 0);
+  assert.equal(await MemberAuditEvent.countDocuments({
+    member: member._id,
+    action: 'member.renewed',
+  }), 0);
+  assert.equal(await MemberIdempotency.countDocuments({ operation: 'member.renew' }), 0);
+});
+
+test('validates exact monthly and quarterly prices and yearly integer-cent bounds and coverage rounding', async () => {
+  const actor = await createStaffSession();
+  const monthly = await createMemberFixture(1, { expiryDate: '2030-01-31' });
+  await assert.rejects(
+    renewMember(renewInput(actor.sessionToken, monthly, { amountCents: 79_999 })),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+  const monthlyResponse = await renewMember(
+    renewInput(actor.sessionToken, monthly, { amountCents: 80_000 }),
+  );
+  assert.equal(monthlyResponse.member.expiryDate, '2030-02-28');
+
+  const quarterly = await createMemberFixture(2, {
+    expiryDate: '2030-01-31',
+  });
+  await assert.rejects(
+    renewMember(renewInput(actor.sessionToken, quarterly, {
+      plan: 'quarterly',
+      amountCents: 219_999,
+    })),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+  const quarterlyResponse = await renewMember(
+    renewInput(actor.sessionToken, quarterly, {
+      plan: 'quarterly',
+      amountCents: 220_000,
+    }),
+  );
+  assert.equal(quarterlyResponse.member.expiryDate, '2030-04-30');
+
+  const leapYearMonthEnd = await createMemberFixture(20, {
+    expiryDate: '2028-01-31',
+  });
+  const leapMonthResponse = await renewMember(
+    renewInput(actor.sessionToken, leapYearMonthEnd),
+  );
+  assert.equal(leapMonthResponse.member.expiryDate, '2028-02-29');
+  const leapYearFullCycle = await createMemberFixture(21, {
+    expiryDate: '2028-01-31',
+  });
+  const fullYearResponse = await renewMember(
+    renewInput(actor.sessionToken, leapYearFullCycle, {
+      plan: 'yearly',
+      amountCents: 800_000,
+    }),
+  );
+  assert.equal(fullYearResponse.member.expiryDate, '2029-01-30');
+
+  const yearlyAmounts = [
+    [49_999, null, 'invalid'],
+    [50_000, 23],
+    [51_506, 23],
+    [51_507, 24],
+    [400_000, 183],
+    [800_000, 365],
+    [800_001, null, 'invalid'],
+  ];
+  let sequence = 3;
+  for (const [amountCents, coverageDays, invalid] of yearlyAmounts) {
+    const member = await createMemberFixture(sequence, {
+      phone: `09${String(sequence).padStart(8, '0')}`,
+      expiryDate: '2030-01-31',
+    });
+    sequence += 1;
+    const input = renewInput(actor.sessionToken, member, {
+      plan: 'yearly',
+      amountCents,
+    });
+    if (invalid) {
+      await assert.rejects(
+        renewMember(input),
+        (error) => error.code === 'INVALID_INPUT',
+      );
+      continue;
+    }
+    const response = await renewMember(input);
+    assert.equal(response.member.expiryDate, shiftDateOnly('2030-01-31', coverageDays));
+    assert.equal(response.member.balanceDueCents, 800_000 - amountCents);
+    assert.equal(response.payment.isPartial, amountCents < 800_000);
+    assert.equal(response.payment.isInstallment, false);
+  }
+});
+
+test('allows only eligible yearly installments and correctly records a cleared installment', async () => {
+  const actor = await createStaffSession();
+  const today = currentAddisDateOnly();
+  for (let daysOverdue = 0; daysOverdue <= 3; daysOverdue += 1) {
+    const sequence = 10 + daysOverdue;
+    const member = await createMemberFixture(sequence, {
+      plan: 'yearly',
+      expiryDate: shiftDateOnly(today, -daysOverdue),
+      balanceDueCents: 100_000,
+    });
+    const response = await renewMember(renewInput(actor.sessionToken, member, {
+      plan: 'yearly',
+      amountCents: daysOverdue === 3 ? 100_000 : 50_000,
+    }));
+    assert.equal(response.payment.isInstallment, true);
+    assert.equal(response.payment.isPartial, daysOverdue !== 3);
+    assert.equal(response.member.balanceDueCents, daysOverdue === 3 ? 0 : 50_000);
+    assert.equal(response.member.expiryDate, member.expiryDate);
+    assert.equal(response.payment.coversUntil, member.expiryDate);
+    assert.equal(response.payment.priorUnpaidPreservedCents, 0);
+    assert.equal(response.member.historicalUnpaidDebtCents, 0);
+  }
+
+  const smallBalance = await createMemberFixture(14, {
+    plan: 'yearly',
+    expiryDate: today,
+    balanceDueCents: 25_000,
+  });
+  for (const amountCents of [24_999, 25_001]) {
+    await assert.rejects(
+      renewMember(renewInput(actor.sessionToken, smallBalance, {
+        plan: 'yearly',
+        amountCents,
+      })),
+      (error) => error.code === 'INVALID_INPUT',
+    );
+  }
+  const cleared = await renewMember(renewInput(actor.sessionToken, smallBalance, {
+    plan: 'yearly',
+    amountCents: 25_000,
+  }));
+  assert.equal(cleared.payment.isInstallment, true);
+  assert.equal(cleared.payment.isPartial, false);
+  assert.equal(cleared.member.balanceDueCents, 0);
+  assert.equal(cleared.member.expiryDate, today);
+});
+
+test('uses expiry-day/grace boundaries and starts a new cycle after day three overdue', async () => {
+  const actor = await createStaffSession();
+  const today = currentAddisDateOnly();
+  for (let daysOverdue = 0; daysOverdue <= 4; daysOverdue += 1) {
+    const sequence = 20 + daysOverdue;
+    const oldExpiryDate = shiftDateOnly(today, -daysOverdue);
+    const member = await createMemberFixture(sequence, { expiryDate: oldExpiryDate });
+    const response = await renewMember(renewInput(actor.sessionToken, member));
+    assert.equal(
+      response.member.expiryDate,
+      addMonthsDateOnly(daysOverdue <= 3 ? oldExpiryDate : today, 1),
+    );
+  }
+
+  for (const daysOverdue of [-1, 4]) {
+    const sequence = 30 + daysOverdue;
+    const oldExpiryDate = shiftDateOnly(today, -daysOverdue);
+    const member = await createMemberFixture(sequence, {
+      plan: 'yearly',
+      expiryDate: oldExpiryDate,
+      balanceDueCents: 100_000,
+    });
+    const response = await renewMember(renewInput(actor.sessionToken, member, {
+      plan: 'yearly',
+      amountCents: 50_000,
+    }));
+    assert.equal(response.payment.isInstallment, false);
+    assert.equal(response.payment.priorUnpaidPreservedCents, 100_000);
+    assert.equal(
+      response.member.expiryDate,
+      shiftDateOnly(daysOverdue > 3 ? today : oldExpiryDate, 23),
+    );
+  }
+});
+
+test('plan changes preserve old unpaid balance as historical debt and calculate the new balance independently', async () => {
+  const actor = await createStaffSession();
+  const member = await createMemberFixture(1, {
+    plan: 'monthly',
+    expiryDate: '2030-01-31',
+    balanceDueCents: 125_000,
+    historicalUnpaidDebtCents: 2_500,
+    historicalUnpaidDebts: [{
+      previousPlan: 'quarterly',
+      unpaidAmountCents: 2_500,
+      previousExpiryDate: '2025-01-01',
+      recordedAt: new Date('2025-01-01T00:00:00.000Z'),
+      note: null,
+    }],
+  });
+  const response = await renewMember(renewInput(actor.sessionToken, member, {
+    plan: 'yearly',
+    amountCents: 200_000,
+  }));
+  const updated = await Member.findById(member._id).lean();
+  assert.equal(updated.balanceDueCents, 600_000);
+  assert.equal(updated.historicalUnpaidDebtCents, 127_500);
+  assert.equal(updated.historicalUnpaidDebts.length, 2);
+  assert.equal(updated.historicalUnpaidDebts[1].previousPlan, 'monthly');
+  assert.equal(updated.historicalUnpaidDebts[1].unpaidAmountCents, 125_000);
+  assert.equal(updated.historicalUnpaidDebts[1].previousExpiryDate, '2030-01-31');
+  assert.equal(response.payment.priorUnpaidPreservedCents, 125_000);
+  assert.equal(response.payment.balanceDueCents, 600_000);
+  assert.equal(response.payment.isPartial, true);
+
+  const graceMember = await createMemberFixture(2, {
+    plan: 'yearly',
+    expiryDate: shiftDateOnly(currentAddisDateOnly(), -2),
+    balanceDueCents: 75_000,
+  });
+  const changedPlan = await renewMember(renewInput(actor.sessionToken, graceMember, {
+    plan: 'quarterly',
+    amountCents: 220_000,
+  }));
+  assert.equal(changedPlan.payment.isInstallment, false);
+  assert.equal(changedPlan.payment.priorUnpaidPreservedCents, 75_000);
+  assert.equal(changedPlan.member.balanceDueCents, 0);
+  assert.equal(changedPlan.member.historicalUnpaidDebtCents, 75_000);
+});
+
+test('records the exact Member versions, Payment snapshots, and one renewal audit event', async () => {
+  const actor = await createStaffSession();
+  const member = await createMemberFixture(1, {
+    expiryDate: '2030-01-31',
+    balanceDueCents: 25_000,
+  });
+  const before = new Date();
+  const response = await renewMember(renewInput(actor.sessionToken, member, {
+    plan: 'yearly',
+    amountCents: 100_000,
+    method: 'mobile_money',
+  }));
+  const after = new Date();
+  const [storedMember, payment, event, record] = await Promise.all([
+    Member.findById(member._id).lean(),
+    Payment.findOne({ member: member._id }).lean(),
+    MemberAuditEvent.findOne({ member: member._id }).lean(),
+    MemberIdempotency.findOne({ operation: 'member.renew' }).lean(),
+  ]);
+  assert.equal(storedMember.__v, member.__v + 1);
+  assert.equal(response.member.memberVersion, storedMember.__v);
+  assert.equal(event.memberVersionBefore, member.__v);
+  assert.equal(event.memberVersionAfter, storedMember.__v);
+  assert.deepEqual(event.before.membership, {
+    plan: member.plan,
+    expiryDate: member.expiryDate,
+    balanceDueCents: member.balanceDueCents,
+    historicalUnpaidDebtCents: member.historicalUnpaidDebtCents,
+    isArchived: member.isArchived,
+  });
+  assert.deepEqual(event.after.membership, {
+    plan: storedMember.plan,
+    expiryDate: storedMember.expiryDate,
+    balanceDueCents: storedMember.balanceDueCents,
+    historicalUnpaidDebtCents: storedMember.historicalUnpaidDebtCents,
+    isArchived: storedMember.isArchived,
+  });
+  assert.equal(payment.amountCents, 100_000);
+  assert.equal(payment.method, 'mobile_money');
+  assert.equal(payment.coversUntil, storedMember.expiryDate);
+  assert.equal(payment.isPartial, true);
+  assert.equal(payment.balanceDueCents, 700_000);
+  assert.equal(payment.isInstallment, false);
+  assert.equal(payment.priorUnpaidPreservedCents, 25_000);
+  assert.equal(payment.balanceTrackedOnMember, true);
+  assert.ok(payment.createdAt >= before && payment.createdAt <= after);
+  assert.equal(event.paymentDetails.paymentId.toString(), payment._id.toString());
+  assert.equal(event.idempotencyRecordId.toString(), record._id.toString());
+  assert.equal(record.auditEventId.toString(), event._id.toString());
+  assert.equal(event.action, 'member.renewed');
+  assert.ok(event.occurredAt >= before && event.occurredAt <= after);
+  assert.equal(await Payment.countDocuments({}), 1);
+  assert.equal(await MemberAuditEvent.countDocuments({ action: 'member.renewed' }), 1);
+});
+
+test('replays the same renewal idempotently and conflicts on changed payload or method presence', async () => {
+  const actor = await createStaffSession();
+  const member = await createMemberFixture(1, { expiryDate: '2030-01-31' });
+  const input = renewInput(actor.sessionToken, member, {
+    idempotencyKey: randomUUID().toUpperCase(),
+  });
+  delete input.method;
+  const first = await renewMember(input);
+  const replay = await renewMember({
+    ...input,
+    idempotencyKey: input.idempotencyKey.toLowerCase(),
+  });
+  assert.deepEqual(replay, first);
+  assert.equal(first.payment.method, 'cash');
+
+  for (const changed of [{ amountCents: 80_001 }, { method: 'cash' }]) {
+    await assert.rejects(
+      renewMember({ ...input, ...changed }),
+      (error) => error instanceof AppError
+        && error.code === 'IDEMPOTENCY_CONFLICT'
+        && error.statusCode === 409,
+    );
+  }
+  const record = await MemberIdempotency.findOne({ operation: 'member.renew' }).lean();
+  assert.equal(record.keyHash, createHash('sha256')
+    .update(input.idempotencyKey.toLowerCase(), 'utf8')
+    .digest('hex'));
+  assert.equal(await Payment.countDocuments({}), 1);
+  assert.equal(await MemberAuditEvent.countDocuments({ action: 'member.renewed' }), 1);
+  assert.equal(await MemberIdempotency.countDocuments({ operation: 'member.renew' }), 1);
+});
+
+test('returns the established not-found error, scopes renewal keys by actor, and authenticates before replay', async () => {
+  const owner = await createStaffSession({ role: 'owner' });
+  const receptionist = await createStaffSession({ role: 'receptionist' });
+  const member = await createMemberFixture(1, { expiryDate: '2030-01-31' });
+  const sharedKey = randomUUID();
+  const ownerInput = renewInput(owner.sessionToken, member, { idempotencyKey: sharedKey });
+  const receptionistInput = renewInput(receptionist.sessionToken, member, {
+    idempotencyKey: sharedKey,
+  });
+  await renewMember(ownerInput);
+  await renewMember(receptionistInput);
+  const records = await MemberIdempotency.find({ operation: 'member.renew' })
+    .sort({ actorStaffId: 1 })
+    .lean();
+  assert.equal(records.length, 2);
+  assert.notEqual(records[0].actorStaffId.toString(), records[1].actorStaffId.toString());
+
+  await assert.rejects(
+    renewMember(renewInput(receptionist.sessionToken, member, { memberId: 'GYM-9999' })),
+    (error) => error instanceof AppError
+      && error.code === 'MEMBER_NOT_FOUND'
+      && error.statusCode === 404,
+  );
+  await Session.updateOne(
+    { staffId: owner.staff._id },
+    { $set: { revokedAt: new Date(), revocationReason: 'logout' } },
+  );
+  await assert.rejects(
+    renewMember(ownerInput),
+    (error) => error.code === 'SESSION_INVALID',
+  );
+  assert.equal(await Payment.countDocuments({ member: member._id }), 2);
+  assert.equal(await MemberAuditEvent.countDocuments({
+    member: member._id,
+    action: 'member.renewed',
+  }), 2);
+  assert.equal(await MemberIdempotency.countDocuments({ operation: 'member.renew' }), 2);
+});
+
+test('concurrent duplicate renewals commit one Member, Payment, audit, and idempotency write', async () => {
+  const actor = await createStaffSession();
+  const member = await createMemberFixture(1, { expiryDate: '2030-01-31' });
+  const input = renewInput(actor.sessionToken, member);
+  const [first, second] = await Promise.all([
+    renewMember(input),
+    renewMember({ ...input }),
+  ]);
+  assert.deepEqual(first, second);
+  assert.equal(await Payment.countDocuments({ member: member._id }), 1);
+  assert.equal(await MemberAuditEvent.countDocuments({
+    member: member._id,
+    action: 'member.renewed',
+  }), 1);
+  assert.equal(await MemberIdempotency.countDocuments({ operation: 'member.renew' }), 1);
+  assert.equal((await Member.findById(member._id).lean()).__v, member.__v + 1);
+});
+
+test('rejects Member version conflicts and rolls back Payment, audit, and idempotency failures', async () => {
+  const actor = await createStaffSession();
+  const member = await createMemberFixture(1, { expiryDate: '2030-01-31' });
+  const originalUpdateOne = Member.updateOne;
+  Member.updateOne = async () => ({ matchedCount: 0 });
+  try {
+    await assert.rejects(
+      renewMember(renewInput(actor.sessionToken, member)),
+      (error) => error instanceof AppError && error.code === 'CONCURRENT_MODIFICATION',
+    );
+  } finally {
+    Member.updateOne = originalUpdateOne;
+  }
+  assert.equal((await Member.findById(member._id).lean()).__v, member.__v);
+
+  for (const stage of ['Payment', 'MemberAuditEvent', 'MemberIdempotency']) {
+    await assert.rejects(
+      injectFailureAfterWrite(stage, () => renewMember(renewInput(actor.sessionToken, member))),
+      new RegExp(`Injected failure after ${stage}`),
+    );
+    assert.equal((await Member.findById(member._id).lean()).__v, member.__v);
+    assert.equal(await Payment.countDocuments({ member: member._id }), 0);
+    assert.equal(await MemberAuditEvent.countDocuments({
+      member: member._id,
+      action: 'member.renewed',
+    }), 0);
+    assert.equal(await MemberIdempotency.countDocuments({ operation: 'member.renew' }), 0);
+  }
+
+  const response = await renewMember(renewInput(actor.sessionToken, member));
+  assert.equal(response.member.memberVersion, member.__v + 1);
+  assert.equal(await Payment.countDocuments({ member: member._id }), 1);
+  assert.equal(await MemberAuditEvent.countDocuments({ action: 'member.renewed' }), 1);
+});
+
+test('rejects invalid shapes, unknown fields, accessors, symbols, and protected renewal fields', async () => {
+  const actor = await createStaffSession();
+  const member = await createMemberFixture(1, { expiryDate: '2030-01-31' });
+  const cases = [
+    { plan: 'invalid' },
+    { amountCents: 80_000.5 },
+    { amountCents: Number.MAX_SAFE_INTEGER + 1 },
+    { amountCents: 0 },
+    { method: 'credit' },
+    { idempotencyKey: 'not-a-uuid' },
+    { createdAt: new Date() },
+    { paymentId: new mongoose.Types.ObjectId() },
+    { actorStaffId: actor.staff._id },
+    { sequence: 10 },
+  ];
+  for (const overrides of cases) {
+    await assert.rejects(
+      renewMember(renewInput(actor.sessionToken, member, overrides)),
+      (error) => error instanceof AppError && error.code === 'INVALID_INPUT',
+    );
+  }
+
+  let getterCalls = 0;
+  const accessor = renewInput(actor.sessionToken, member);
+  Object.defineProperty(accessor, 'amountCents', {
+    enumerable: true,
+    get() {
+      getterCalls += 1;
+      return 80_000;
+    },
+  });
+  const symbolField = renewInput(actor.sessionToken, member);
+  symbolField[Symbol('protected')] = true;
+  for (const input of [accessor, symbolField, null, []]) {
+    await assert.rejects(
+      renewMember(input),
+      (error) => error instanceof AppError && error.code === 'INVALID_INPUT',
+    );
+  }
+  assert.equal(getterCalls, 0);
+  assert.equal(await Payment.countDocuments({}), 0);
+  assert.equal(await MemberAuditEvent.countDocuments({ action: 'member.renewed' }), 0);
+  assert.equal(await MemberIdempotency.countDocuments({ operation: 'member.renew' }), 0);
 });
 
 test('Owner and Receptionist can read Member records and payment history through fenced sessions', async () => {

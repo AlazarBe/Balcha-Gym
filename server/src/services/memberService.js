@@ -368,25 +368,25 @@ async function requireAuthorizedActor(actorSessionToken, transaction) {
   return staff;
 }
 
-function idempotencyScope(actorStaffId, keyHash) {
+function idempotencyScope(actorStaffId, keyHash, operation = 'member.register') {
   return {
-    operation: 'member.register',
+    operation,
     actorStaffId,
     keyHash,
   };
 }
 
-function returnStoredResponse(record, requestFingerprint) {
+function returnStoredResponse(record, requestFingerprint, operationName = 'registration') {
   if (record.requestFingerprint !== requestFingerprint) {
     throw new AppError(
-      'Idempotency key was already used for a different registration request.',
+      `Idempotency key was already used for a different ${operationName} request.`,
       409,
       'IDEMPOTENCY_CONFLICT',
     );
   }
   if (record.state !== 'completed' || !record.responseSnapshot) {
     throw serviceUnavailable(
-      'Registration idempotency state is unavailable.',
+      `${operationName[0].toUpperCase()}${operationName.slice(1)} idempotency state is unavailable.`,
       'IDEMPOTENCY_STATE_INVALID',
     );
   }
@@ -758,16 +758,21 @@ function isIdempotencyScopeDuplicate(error) {
     || error.message?.includes('uniq_member_idempotency_scope') === true;
 }
 
-async function recoverIdempotencyRace(input, originalError) {
+async function recoverIdempotencyRace(
+  input,
+  originalError,
+  operation = 'member.register',
+  operationName = 'registration',
+) {
   const recovered = await withAuthenticationTransaction(async (transaction) => {
     const actor = await requireAuthorizedActor(input.actorSessionToken, transaction);
     const record = await MemberIdempotency.findOne(
-      idempotencyScope(actor._id, input.keyHash),
+      idempotencyScope(actor._id, input.keyHash, operation),
     )
       .session(transaction)
       .lean();
     return record
-      ? returnStoredResponse(record, input.requestFingerprint)
+      ? returnStoredResponse(record, input.requestFingerprint, operationName)
       : null;
   });
   if (recovered === null) throw originalError;
@@ -803,6 +808,348 @@ export async function registerMember(input) {
         'A Member with this phone number is already registered.',
         409,
         'MEMBER_PHONE_CONFLICT',
+      );
+    }
+    throw error;
+  }
+}
+
+const RENEWAL_INPUT_FIELDS = new Set([
+  'actorSessionToken',
+  'idempotencyKey',
+  'memberId',
+  'plan',
+  'amountCents',
+  'method',
+]);
+const RENEWAL_OPERATION = 'member.renew';
+const RENEWAL_OPERATION_NAME = 'renewal';
+const ADDIS_ABABA_TIME_ZONE = 'Africa/Addis_Ababa';
+const MILLISECONDS_PER_CALENDAR_DAY = 86_400_000;
+
+function validateRenewalInput(input) {
+  const values = validateReadInput(input, RENEWAL_INPUT_FIELDS, 'Member renewal input');
+  if (
+    typeof values.idempotencyKey !== 'string'
+    || !UUID_V4_REGEX.test(values.idempotencyKey)
+  ) {
+    throw invalidInput('Idempotency key must be a UUIDv4.');
+  }
+  const identifier = normalizeMemberIdentifier(values.memberId);
+  const memberId = Object.hasOwn(identifier, 'memberId')
+    ? identifier.memberId
+    : identifier._id.toString();
+  if (!Object.hasOwn(PLAN_PRICES_CENTS, values.plan)) {
+    throw invalidInput('Membership plan is invalid.');
+  }
+  if (!Number.isSafeInteger(values.amountCents) || values.amountCents <= 0) {
+    throw invalidInput('Payment amount must be a positive integer number of cents.');
+  }
+  const method = Object.hasOwn(values, 'method') ? values.method : 'cash';
+  if (!['cash', 'mobile_money', 'other'].includes(method)) {
+    throw invalidInput('Payment method is invalid.');
+  }
+
+  const provided = {
+    memberId,
+    plan: values.plan,
+    amountCents: values.amountCents,
+  };
+  if (Object.hasOwn(values, 'method')) provided.method = method;
+  const fingerprintPayload = {
+    provided,
+    effective: {
+      memberId,
+      plan: values.plan,
+      amountCents: values.amountCents,
+      method,
+    },
+  };
+  return {
+    actorSessionToken: values.actorSessionToken,
+    identifier,
+    keyHash: createHash('sha256')
+      .update(values.idempotencyKey.toLowerCase(), 'utf8')
+      .digest('hex'),
+    requestFingerprint: createHash('sha256')
+      .update(canonicalizeJson(fingerprintPayload), 'utf8')
+      .digest('hex'),
+    plan: values.plan,
+    amountCents: values.amountCents,
+    method,
+  };
+}
+
+function addCalendarDaysToDateOnly(value, days) {
+  const dateParts = parseDateOnly(value);
+  return addCalendarDays(dateParts, days);
+}
+
+function currentAddisDateOnly() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: ADDIS_ABABA_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+  const fields = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${fields.year}-${fields.month}-${fields.day}`;
+}
+
+function calendarDaysBetween(laterDateOnly, earlierDateOnly) {
+  const later = parseDateOnly(laterDateOnly).date.getTime();
+  const earlier = parseDateOnly(earlierDateOnly).date.getTime();
+  return (later - earlier) / MILLISECONDS_PER_CALENDAR_DAY;
+}
+
+function memberMembershipSnapshot(member) {
+  return {
+    plan: member.plan,
+    expiryDate: member.expiryDate,
+    balanceDueCents: member.balanceDueCents,
+    historicalUnpaidDebtCents: member.historicalUnpaidDebtCents,
+    isArchived: member.isArchived,
+  };
+}
+
+function calculateRenewal(member, input, todayDateOnly) {
+  if (
+    !Number.isSafeInteger(member.balanceDueCents)
+    || member.balanceDueCents < 0
+    || !Number.isSafeInteger(member.historicalUnpaidDebtCents)
+    || member.historicalUnpaidDebtCents < 0
+    || !Array.isArray(member.historicalUnpaidDebts)
+  ) {
+    throw serviceUnavailable('Member financial state is invalid.', 'MEMBER_FINANCIAL_STATE_INVALID');
+  }
+
+  const daysOverdue = calendarDaysBetween(todayDateOnly, member.expiryDate);
+  const isInstallment = input.plan === 'yearly'
+    && member.plan === 'yearly'
+    && member.balanceDueCents > 0
+    && daysOverdue >= 0
+    && daysOverdue <= 3;
+  const minimumAmount = isInstallment
+    ? Math.min(MIN_YEARLY_PARTIAL_CENTS, member.balanceDueCents)
+    : MIN_YEARLY_PARTIAL_CENTS;
+  const maximumAmount = isInstallment
+    ? member.balanceDueCents
+    : PLAN_PRICES_CENTS.yearly;
+
+  if (input.plan === 'monthly' || input.plan === 'quarterly') {
+    if (input.amountCents !== PLAN_PRICES_CENTS[input.plan]) {
+      throw invalidInput('Monthly and quarterly renewals require the exact plan price.');
+    }
+  } else if (input.amountCents < minimumAmount || input.amountCents > maximumAmount) {
+    throw invalidInput(
+      isInstallment
+        ? 'Yearly installment payment is outside the permitted balance range.'
+        : 'Yearly renewal payment is outside the permitted range.',
+    );
+  }
+
+  const baseDate = daysOverdue > 3 ? todayDateOnly : member.expiryDate;
+  let expiryDate = member.expiryDate;
+  let balanceDueCents = 0;
+  let priorUnpaidPreservedCents = 0;
+  let historicalUnpaidDebtCents = member.historicalUnpaidDebtCents;
+  let historicalUnpaidDebts = member.historicalUnpaidDebts;
+
+  if (isInstallment) {
+    balanceDueCents = member.balanceDueCents - input.amountCents;
+  } else {
+    if (member.balanceDueCents > 0) {
+      priorUnpaidPreservedCents = member.balanceDueCents;
+      historicalUnpaidDebtCents += member.balanceDueCents;
+      if (!Number.isSafeInteger(historicalUnpaidDebtCents)) {
+        throw serviceUnavailable(
+          'Member historical debt cannot be incremented safely.',
+          'MEMBER_FINANCIAL_STATE_INVALID',
+        );
+      }
+      historicalUnpaidDebts = [
+        ...member.historicalUnpaidDebts,
+        {
+          previousPlan: member.plan,
+          unpaidAmountCents: member.balanceDueCents,
+          previousExpiryDate: member.expiryDate,
+          recordedAt: new Date(),
+          note: null,
+        },
+      ];
+    }
+    if (input.plan === 'monthly') {
+      expiryDate = addCalendarMonths(parseDateOnly(baseDate), 1);
+    } else if (input.plan === 'quarterly') {
+      expiryDate = addCalendarMonths(parseDateOnly(baseDate), 3);
+    } else {
+      const coverageDays = Number(
+        (365n * BigInt(input.amountCents) + 400_000n) / 800_000n,
+      );
+      expiryDate = addCalendarDaysToDateOnly(baseDate, coverageDays);
+      balanceDueCents = PLAN_PRICES_CENTS.yearly - input.amountCents;
+    }
+  }
+
+  if (!DATE_ONLY_REGEX.test(expiryDate)) {
+    throw invalidInput('Membership expiry date exceeds the supported date range.');
+  }
+  return {
+    expiryDate,
+    balanceDueCents,
+    isInstallment,
+    isPartial: balanceDueCents > 0,
+    priorUnpaidPreservedCents,
+    historicalUnpaidDebtCents,
+    historicalUnpaidDebts,
+  };
+}
+
+async function createRenewal(input, actor, transaction) {
+  const member = await Member.findOne(input.identifier)
+    .read('primary')
+    .session(transaction)
+    .lean();
+  if (!member) {
+    throw new AppError('Member was not found.', 404, 'MEMBER_NOT_FOUND');
+  }
+  if (member.isArchived) {
+    throw new AppError('Archived Members cannot be renewed.', 409, 'MEMBER_ARCHIVED');
+  }
+  const hasActiveFreeze = (member.freezeState !== null && member.freezeState !== undefined)
+    || member.isFrozen === true
+    || member.freezeState?.isFrozen === true;
+  if (hasActiveFreeze) {
+    throw new AppError('Frozen Members cannot be renewed.', 409, 'MEMBER_FROZEN');
+  }
+  assertMemberVersion(member);
+
+  const todayDateOnly = currentAddisDateOnly();
+  const renewal = calculateRenewal(member, input, todayDateOnly);
+  const memberVersionAfter = member.__v + 1;
+  const updateResult = await Member.updateOne(
+    { _id: member._id, __v: member.__v, isArchived: false },
+    {
+      $set: {
+        plan: input.plan,
+        expiryDate: renewal.expiryDate,
+        balanceDueCents: renewal.balanceDueCents,
+        historicalUnpaidDebtCents: renewal.historicalUnpaidDebtCents,
+        historicalUnpaidDebts: renewal.historicalUnpaidDebts,
+      },
+      $inc: { __v: 1 },
+    },
+    { session: transaction, runValidators: true },
+  );
+  if (updateResult.matchedCount !== 1) {
+    throw new AppError(
+      'The resource changed during the operation. Retry the request.',
+      409,
+      'CONCURRENT_MODIFICATION',
+    );
+  }
+
+  const [payment] = await Payment.create([{
+    member: member._id,
+    amountCents: input.amountCents,
+    method: input.method,
+    coversUntil: renewal.expiryDate,
+    isPartial: renewal.isPartial,
+    balanceDueCents: renewal.balanceDueCents,
+    isInstallment: renewal.isInstallment,
+    priorUnpaidPreservedCents: renewal.priorUnpaidPreservedCents,
+    balanceTrackedOnMember: true,
+  }], { session: transaction });
+
+  const idempotencyRecordId = new mongoose.Types.ObjectId();
+  const [auditEvent] = await MemberAuditEvent.create([{
+    member: member._id,
+    memberIdSnapshot: member.memberId,
+    actorStaffId: actor._id,
+    actorSnapshot: {
+      id: String(actor._id),
+      name: actor.name,
+      role: actor.role,
+    },
+    action: 'member.renewed',
+    memberVersionBefore: member.__v,
+    memberVersionAfter,
+    before: { membership: memberMembershipSnapshot(member) },
+    after: {
+      membership: memberMembershipSnapshot({
+        ...member,
+        plan: input.plan,
+        expiryDate: renewal.expiryDate,
+        balanceDueCents: renewal.balanceDueCents,
+        historicalUnpaidDebtCents: renewal.historicalUnpaidDebtCents,
+      }),
+    },
+    paymentDetails: {
+      paymentId: payment._id,
+      amountCents: payment.amountCents,
+      method: payment.method,
+      coversUntil: payment.coversUntil,
+      isPartial: payment.isPartial,
+      isInstallment: payment.isInstallment,
+      balanceDueCents: payment.balanceDueCents,
+      priorUnpaidPreservedCents: payment.priorUnpaidPreservedCents,
+    },
+    idempotencyRecordId,
+  }], { session: transaction });
+
+  const responseSnapshot = {
+    member: memberResponse({
+      ...member,
+      plan: input.plan,
+      expiryDate: renewal.expiryDate,
+      balanceDueCents: renewal.balanceDueCents,
+      historicalUnpaidDebtCents: renewal.historicalUnpaidDebtCents,
+      __v: memberVersionAfter,
+    }),
+    payment: paymentResponse(payment),
+  };
+  await MemberIdempotency.create([{
+    _id: idempotencyRecordId,
+    operation: RENEWAL_OPERATION,
+    actorStaffId: actor._id,
+    keyHash: input.keyHash,
+    requestFingerprint: input.requestFingerprint,
+    state: 'completed',
+    responseVersion: 1,
+    auditEventId: auditEvent._id,
+    responseSnapshot,
+  }], { session: transaction });
+  return structuredClone(responseSnapshot);
+}
+
+export async function renewMember(input) {
+  const renewal = validateRenewalInput(input);
+  await initializeMemberModels();
+
+  try {
+    return await withAuthenticationTransaction(async (transaction) => {
+      const actor = await requireAuthorizedActor(renewal.actorSessionToken, transaction);
+      const existing = await MemberIdempotency.findOne(
+        idempotencyScope(actor._id, renewal.keyHash, RENEWAL_OPERATION),
+      )
+        .session(transaction)
+        .lean();
+      if (existing) {
+        return returnStoredResponse(
+          existing,
+          renewal.requestFingerprint,
+          RENEWAL_OPERATION_NAME,
+        );
+      }
+      return createRenewal(renewal, actor, transaction);
+    });
+  } catch (error) {
+    if (isIdempotencyScopeDuplicate(error)) {
+      return recoverIdempotencyRace(
+        renewal,
+        error,
+        RENEWAL_OPERATION,
+        RENEWAL_OPERATION_NAME,
       );
     }
     throw error;
