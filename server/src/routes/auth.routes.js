@@ -29,12 +29,12 @@ import {
 import { csrfTokensMatch } from '../services/csrfService.js';
 import { AppError } from '../errors/AppError.js';
 import {
-  archiveMember,
   assignMemberToLocker,
   createLocker,
   reassignMemberLocker,
   releaseLockerSlot,
 } from '../services/lockerService.js';
+import { createMemberRouter } from './member.routes.js';
 import {
   createClientIpMiddleware,
   parseAuthCookies,
@@ -109,6 +109,10 @@ function requireOwner(req, _res, next) {
 }
 
 function requireLockerStaff(req, _res, next) {
+  return requireMemberStaff(req, _res, next);
+}
+
+function requireMemberStaff(req, _res, next) {
   if (!['owner', 'receptionist'].includes(req.auth?.staff?.role)) {
     return next(new AuthenticationServiceError(
       'NOT_AUTHORIZED',
@@ -164,6 +168,17 @@ export function createAuthRouter({ config, rateLimiter }) {
   const requireSession = createRequireSession(config);
   router.use(parseAuthCookies);
   router.use(createClientIpMiddleware(config));
+  router.use('/members', createMemberRouter({
+    requireSession,
+    requireMemberStaff,
+    requireOwner,
+    requireSessionCsrf,
+    asyncRoute,
+    bodyObject,
+    allowFields,
+    requestObjectId,
+    success,
+  }));
 
   router.post(
     '/lockers',
@@ -227,30 +242,6 @@ export function createAuthRouter({ config, rateLimiter }) {
       const result = await releaseLockerSlot({
         lockerNumber: requestPathInteger(req.params.lockerNumber, 'Locker number'),
         slotNumber: requestPathInteger(req.params.slotNumber, 'Slot number', 4),
-        actorSessionToken: req.auth.sessionToken,
-      });
-      return success(res, 200, result);
-    }),
-  );
-
-  router.post(
-    '/members/:memberId/archive',
-    requireSession,
-    requireOwner,
-    requireSessionCsrf,
-    asyncRoute(async (req, res) => {
-      const body = bodyObject(req);
-      allowFields(body, ['reason']);
-      if (
-        typeof body.reason !== 'string'
-        || !body.reason.trim()
-        || [...body.reason].length > 500
-      ) {
-        throw new AppError('Archive reason is invalid.', 400, 'VALIDATION_ERROR');
-      }
-      const result = await archiveMember({
-        memberId: requestObjectId(req.params.memberId, 'Member identifier'),
-        reason: body.reason,
         actorSessionToken: req.auth.sessionToken,
       });
       return success(res, 200, result);

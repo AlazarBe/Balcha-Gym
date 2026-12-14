@@ -53,7 +53,12 @@ export function createApp(configOverrides = {}, options = {}) {
       .map((header) => header.trim().toLowerCase())
       .filter(Boolean);
     const allowedMethods = new Set(['GET', 'POST', 'PATCH', 'DELETE']);
-    const allowedHeaders = new Set(['content-type', 'x-csrf-token', 'x-request-id']);
+    const allowedHeaders = new Set([
+      'content-type',
+      'idempotency-key',
+      'x-csrf-token',
+      'x-request-id',
+    ]);
     let normalizedOrigin;
     try {
       const url = new URL(origin);
@@ -98,7 +103,7 @@ export function createApp(configOverrides = {}, options = {}) {
     },
     credentials: true,
     methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'X-CSRF-Token', 'X-Request-ID'],
+    allowedHeaders: ['Content-Type', 'Idempotency-Key', 'X-CSRF-Token', 'X-Request-ID'],
   }));
 
   app.use(createAuthOriginMiddleware(config.frontendOrigins));
