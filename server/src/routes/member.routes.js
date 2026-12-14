@@ -12,6 +12,7 @@ import {
   restoreMember,
   updateMemberContact,
 } from '../services/memberService.js';
+import { getMemberAttendanceHistory } from '../services/attendanceService.js';
 
 const UUID_V4_REGEX = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
 const MEMBER_IDENTIFIER_REGEX = /^(?:GYM-\d{4,}|[a-f\d]{24})$/i;
@@ -149,6 +150,19 @@ export function createMemberRouter({
     requireMemberStaff,
     asyncRoute(async (req, res) => {
       const result = await getMemberPayments({
+        actorSessionToken: req.auth.sessionToken,
+        memberId: memberIdentifier(req.params.memberId),
+      });
+      return success(res, 200, result);
+    }),
+  );
+
+  router.get(
+    '/:memberId/attendance',
+    requireSession,
+    requireMemberStaff,
+    asyncRoute(async (req, res) => {
+      const result = await getMemberAttendanceHistory({
         actorSessionToken: req.auth.sessionToken,
         memberId: memberIdentifier(req.params.memberId),
       });

@@ -7,6 +7,7 @@ export { RateLimitCounter } from './rateLimitCounter.js';
 export { PreAuthChallenge } from './preAuthChallenge.js';
 export { SecurityAuditEvent } from './securityAuditEvent.js';
 export { Member } from './member.js';
+export { Attendance } from './attendance.js';
 export { Counter } from './counter.js';
 export { Payment } from './payment.js';
 export { MemberIdempotency } from './memberIdempotency.js';

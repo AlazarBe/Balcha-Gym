@@ -218,6 +218,7 @@ const memberSchema = new Schema({
     },
   },
   balanceDueCents: { type: Number, required: true, default: 0, min: 0, validate: Number.isSafeInteger },
+  attendanceFence: { type: Number, required: true, default: 0, min: 0, validate: Number.isSafeInteger },
   balanceVersion: { type: Number, required: true, default: 1, enum: [1], validate: Number.isSafeInteger },
   historicalUnpaidDebtCents: { type: Number, required: true, default: 0, min: 0, validate: Number.isSafeInteger },
   historicalUnpaidDebts: { type: [historicalDebtSchema], default: [] },

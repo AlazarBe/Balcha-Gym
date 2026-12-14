@@ -9,6 +9,7 @@ import {
   Payment,
 } from '../models/index.js';
 import { canonicalizeJson } from '../utils/canonicalJson.js';
+import { toAddisDateKey } from '../utils/addisDate.js';
 import { AuthenticationServiceError, withAuthenticationTransaction } from './authServiceUtils.js';
 import { fenceAuthenticatedSessionInTransaction } from './sessionService.js';
 
@@ -824,7 +825,6 @@ const RENEWAL_INPUT_FIELDS = new Set([
 ]);
 const RENEWAL_OPERATION = 'member.renew';
 const RENEWAL_OPERATION_NAME = 'renewal';
-const ADDIS_ABABA_TIME_ZONE = 'Africa/Addis_Ababa';
 const MILLISECONDS_PER_CALENDAR_DAY = 86_400_000;
 
 function validateRenewalInput(input) {
@@ -886,14 +886,7 @@ function addCalendarDaysToDateOnly(value, days) {
 }
 
 function currentAddisDateOnly() {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: ADDIS_ABABA_TIME_ZONE,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(new Date());
-  const fields = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
-  return `${fields.year}-${fields.month}-${fields.day}`;
+  return toAddisDateKey();
 }
 
 function calendarDaysBetween(laterDateOnly, earlierDateOnly) {

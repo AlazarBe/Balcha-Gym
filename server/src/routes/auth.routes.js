@@ -35,6 +35,7 @@ import {
   releaseLockerSlot,
 } from '../services/lockerService.js';
 import { createMemberRouter } from './member.routes.js';
+import { createAttendanceRouter } from './attendance.routes.js';
 import {
   createClientIpMiddleware,
   parseAuthCookies,
@@ -172,6 +173,16 @@ export function createAuthRouter({ config, rateLimiter }) {
     requireSession,
     requireMemberStaff,
     requireOwner,
+    requireSessionCsrf,
+    asyncRoute,
+    bodyObject,
+    allowFields,
+    requestObjectId,
+    success,
+  }));
+  router.use('/attendance', createAttendanceRouter({
+    requireSession,
+    requireMemberStaff,
     requireSessionCsrf,
     asyncRoute,
     bodyObject,

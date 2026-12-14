@@ -10,6 +10,8 @@ function matchesAuthPath(path) {
     || normalizedPath.startsWith('/api/lockers/') || normalizedPath === '/api/lockers'
     || normalizedPath.startsWith('/api/locker-assignments/')
     || normalizedPath === '/api/locker-assignments'
+    || normalizedPath.startsWith('/api/attendance/')
+    || normalizedPath === '/api/attendance'
     || normalizedPath.startsWith('/api/members/') || normalizedPath === '/api/members';
 }
 
