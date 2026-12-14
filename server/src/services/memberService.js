@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import mongoose from 'mongoose';
 import { AppError } from '../errors/AppError.js';
 import {
@@ -912,6 +912,67 @@ function memberMembershipSnapshot(member) {
   };
 }
 
+function validDateOnly(value) {
+  const match = typeof value === 'string' ? value.match(DATE_ONLY_REGEX) : null;
+  if (!match) return false;
+  const [, yearText, monthText, dayText] = match;
+  const year = Number(yearText);
+  const month = Number(monthText);
+  const day = Number(dayText);
+  const date = new Date(0);
+  date.setUTCHours(0, 0, 0, 0);
+  date.setUTCFullYear(year, month - 1, day);
+  return date.getUTCFullYear() === year
+    && date.getUTCMonth() === month - 1
+    && date.getUTCDate() === day;
+}
+
+function validArchiveActorSnapshot(actor) {
+  return actor
+    && typeof actor === 'object'
+    && !Array.isArray(actor)
+    && Object.keys(actor).sort().join(',') === 'id,name,role'
+    && typeof actor.id === 'string'
+    && actor.id.trim().length > 0
+    && actor.id.trim().length <= 128
+    && typeof actor.name === 'string'
+    && actor.name.trim().length > 0
+    && actor.name.trim().length <= 120
+    && ['owner', 'receptionist'].includes(actor.role);
+}
+
+function validArchiveHistoryEntry(entry) {
+  return entry
+    && typeof entry === 'object'
+    && !Array.isArray(entry)
+    && Object.keys(entry).sort().join(',') === 'action,at,by,dateKey,id,reason'
+    && typeof entry.id === 'string'
+    && entry.id.trim().length > 0
+    && entry.id.trim().length <= 128
+    && ['archived', 'restored'].includes(entry.action)
+    && entry.at instanceof Date
+    && Number.isFinite(entry.at.getTime())
+    && validDateOnly(entry.dateKey)
+    && validArchiveActorSnapshot(entry.by)
+    && typeof entry.reason === 'string'
+    && entry.reason.trim().length > 0
+    && entry.reason.trim().length <= 500;
+}
+
+function validArchivedMemberState(member) {
+  return member.isArchived === true
+    && member.archivedAt instanceof Date
+    && Number.isFinite(member.archivedAt.getTime())
+    && validDateOnly(member.archiveDateKey)
+    && typeof member.archiveReason === 'string'
+    && member.archiveReason.trim().length > 0
+    && member.archiveReason.trim().length <= 500
+    && validArchiveActorSnapshot(member.archivedBy)
+    && (member.archiveHistory === undefined
+      || (Array.isArray(member.archiveHistory)
+        && member.archiveHistory.every(validArchiveHistoryEntry)));
+}
+
 function calculateRenewal(member, input, todayDateOnly) {
   if (
     !Number.isSafeInteger(member.balanceDueCents)
@@ -1154,6 +1215,116 @@ export async function renewMember(input) {
     }
     throw error;
   }
+}
+
+function formatLocalDateKey(date) {
+  return [
+    String(date.getFullYear()).padStart(4, '0'),
+    String(date.getMonth() + 1).padStart(2, '0'),
+    String(date.getDate()).padStart(2, '0'),
+  ].join('-');
+}
+
+export async function restoreMember(input) {
+  const values = validateReadInput(
+    input,
+    new Set(['actorSessionToken', 'memberId']),
+    'Member restoration input',
+  );
+  const identifier = normalizeMemberIdentifier(values.memberId);
+  await initializeMemberModels();
+
+  return withAuthenticationTransaction(async (transaction) => {
+    const actor = await requireAuthorizedActor(values.actorSessionToken, transaction);
+    if (actor.role !== 'owner') {
+      throw new AuthenticationServiceError(
+        'NOT_AUTHORIZED',
+        'An active Owner account is required.',
+      );
+    }
+
+    const member = await Member.findOne(identifier)
+      .read('primary')
+      .session(transaction)
+      .lean();
+    if (!member) {
+      throw new AppError('Member was not found.', 404, 'MEMBER_NOT_FOUND');
+    }
+    if (member.isArchived === false) {
+      throw new AppError('Member is already restored.', 409, 'MEMBER_ALREADY_RESTORED');
+    }
+    if (!validArchivedMemberState(member)) {
+      throw new AppError('Member archive state is missing or invalid.', 500, 'MEMBER_DATA_INVALID');
+    }
+    assertMemberVersion(member);
+
+    const restoredAt = new Date();
+    const memberVersionAfter = member.__v + 1;
+    const staffSnapshot = {
+      id: String(actor._id),
+      name: actor.name,
+      role: actor.role,
+    };
+    const historyEntry = {
+      id: `rest-${randomUUID()}`,
+      action: 'restored',
+      at: restoredAt,
+      dateKey: formatLocalDateKey(restoredAt),
+      by: staffSnapshot,
+      reason: member.archiveReason.trim(),
+    };
+    const updateResult = await Member.updateOne(
+      { _id: member._id, __v: member.__v, isArchived: true },
+      {
+        $set: {
+          isArchived: false,
+          archivedAt: null,
+          archiveDateKey: null,
+          archiveReason: null,
+          archivedBy: null,
+        },
+        $push: {
+          archiveHistory: {
+            $each: [historyEntry],
+            $position: 0,
+          },
+        },
+        $inc: { __v: 1 },
+      },
+      { session: transaction, runValidators: true },
+    );
+    if (updateResult.matchedCount !== 1) {
+      throw new AppError(
+        'The resource changed during the operation. Retry the request.',
+        409,
+        'CONCURRENT_MODIFICATION',
+      );
+    }
+
+    const beforeMembership = memberMembershipSnapshot(member);
+    await MemberAuditEvent.create([{
+      member: member._id,
+      memberIdSnapshot: member.memberId,
+      actorStaffId: actor._id,
+      actorSnapshot: staffSnapshot,
+      action: 'member.restored',
+      memberVersionBefore: member.__v,
+      memberVersionAfter,
+      before: { membership: beforeMembership },
+      after: {
+        membership: {
+          ...beforeMembership,
+          isArchived: false,
+        },
+      },
+    }], { session: transaction });
+
+    return memberResponse({
+      ...member,
+      isArchived: false,
+      __v: memberVersionAfter,
+    });
+  });
 }
 
 export async function getMember(input) {

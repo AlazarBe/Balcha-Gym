@@ -7,6 +7,8 @@ import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { createErrorHandler } from '../../src/middleware/errorHandler.js';
 import {
   Counter,
+  Locker,
+  LockerAssignmentEvent,
   Member,
   MemberAuditEvent,
   MemberIdempotency,
@@ -20,6 +22,7 @@ import {
   listMembers,
   registerMember,
   renewMember,
+  restoreMember,
   updateMemberContact,
 } from '../../src/services/memberService.js';
 import { AppError } from '../../src/errors/AppError.js';
@@ -31,6 +34,8 @@ let replicaSet;
 let nextStaffNumber = 1;
 const models = [
   Counter,
+  Locker,
+  LockerAssignmentEvent,
   Member,
   MemberAuditEvent,
   MemberIdempotency,
@@ -1481,6 +1486,261 @@ test('rejects invalid shapes, unknown fields, accessors, symbols, and protected 
   assert.equal(await Payment.countDocuments({}), 0);
   assert.equal(await MemberAuditEvent.countDocuments({ action: 'member.renewed' }), 0);
   assert.equal(await MemberIdempotency.countDocuments({ operation: 'member.renew' }), 0);
+});
+
+test('Owner restoration is soft, preserves Member history and expiry, and does not reassign lockers', async () => {
+  const owner = await createStaffSession({ role: 'owner' });
+  const staffSnapshot = {
+    id: owner.staff._id.toString(),
+    name: owner.staff.name,
+    role: 'owner',
+  };
+  const previousArchiveEntry = {
+    id: 'arch-prior',
+    action: 'archived',
+    at: new Date('2025-01-02T03:04:05.000Z'),
+    dateKey: '2025-01-02',
+    by: staffSnapshot,
+    reason: 'Prior archive.',
+  };
+  const member = await createMemberFixture(1, {
+    isArchived: true,
+    archivedAt: new Date('2026-06-01T00:00:00.000Z'),
+    archiveDateKey: '2026-06-01',
+    archiveReason: 'Membership cancelled.',
+    archivedBy: staffSnapshot,
+    archiveHistory: [previousArchiveEntry],
+    expiryDate: '2024-12-31',
+    balanceDueCents: 12_300,
+    historicalUnpaidDebtCents: 450,
+    historicalUnpaidDebts: [{
+      previousPlan: 'monthly',
+      unpaidAmountCents: 450,
+      previousExpiryDate: '2025-12-31',
+      recordedAt: new Date('2026-01-01T00:00:00.000Z'),
+      note: null,
+    }],
+  });
+  const payment = await Payment.create({
+    member: member._id,
+    amountCents: 80_000,
+    method: 'cash',
+    coversUntil: member.expiryDate,
+    isPartial: false,
+    balanceDueCents: 0,
+    isInstallment: false,
+    priorUnpaidPreservedCents: 0,
+    balanceTrackedOnMember: true,
+  });
+  const locker = await Locker.create({ number: 1 });
+  await LockerAssignmentEvent.create({
+    member: member._id,
+    locker: locker._id,
+    slotNumber: 1,
+    action: 'released',
+    actorStaffId: owner.staff._id,
+  });
+
+  const before = await Member.findById(member._id).lean();
+  const paymentsBefore = await Payment.find({ member: member._id }).lean();
+  const lockerBefore = await Locker.findById(locker._id).lean();
+  const response = await restoreMember({
+    memberId: member.memberId,
+    actorSessionToken: owner.sessionToken,
+  });
+  const [restored, audit, paymentsAfter, lockerAfter, assignmentEvents] = await Promise.all([
+    Member.findById(member._id).lean(),
+    MemberAuditEvent.findOne({ member: member._id, action: 'member.restored' }).lean(),
+    Payment.find({ member: member._id }).lean(),
+    Locker.findById(locker._id).lean(),
+    LockerAssignmentEvent.find({ member: member._id }).lean(),
+  ]);
+
+  assert.equal(response.memberId, member.memberId);
+  assert.equal(response.isArchived, false);
+  assert.equal(response.memberVersion, before.__v + 1);
+  assert.equal(restored._id.toString(), before._id.toString());
+  assert.equal(restored.memberSequence, before.memberSequence);
+  assert.equal(restored.__v, before.__v + 1);
+  assert.equal(restored.isArchived, false);
+  assert.equal(restored.archivedAt, null);
+  assert.equal(restored.archiveDateKey, null);
+  assert.equal(restored.archiveReason, null);
+  assert.equal(restored.archivedBy, null);
+  assert.equal(restored.expiryDate, '2024-12-31');
+  assert.equal(restored.balanceDueCents, before.balanceDueCents);
+  assert.equal(restored.historicalUnpaidDebtCents, before.historicalUnpaidDebtCents);
+  assert.deepEqual(restored.historicalUnpaidDebts, before.historicalUnpaidDebts);
+  assert.equal(restored.archiveHistory.length, 2);
+  assert.deepEqual(restored.archiveHistory[1], before.archiveHistory[0]);
+  assert.equal(restored.archiveHistory[0].action, 'restored');
+  assert.equal(restored.archiveHistory[0].reason, 'Membership cancelled.');
+  assert.equal(restored.archiveHistory[0].by.id, owner.staff._id.toString());
+  assert.ok(restored.archiveHistory[0].at instanceof Date);
+  assert.deepEqual(paymentsAfter, paymentsBefore);
+  assert.equal(paymentsAfter[0]._id.toString(), payment._id.toString());
+  assert.deepEqual(lockerAfter.slots, lockerBefore.slots);
+  assert.equal(lockerAfter.slots[0].member, null);
+  assert.equal(assignmentEvents.length, 1);
+
+  assert.equal(audit.action, 'member.restored');
+  assert.equal(audit.actorStaffId.toString(), owner.staff._id.toString());
+  assert.equal(audit.actorSnapshot.role, 'owner');
+  assert.equal(audit.memberVersionBefore, before.__v);
+  assert.equal(audit.memberVersionAfter, restored.__v);
+  assert.deepEqual(audit.before.membership, {
+    plan: before.plan,
+    expiryDate: before.expiryDate,
+    balanceDueCents: before.balanceDueCents,
+    historicalUnpaidDebtCents: before.historicalUnpaidDebtCents,
+    isArchived: true,
+  });
+  assert.deepEqual(audit.after.membership, {
+    ...audit.before.membership,
+    isArchived: false,
+  });
+  assert.equal(audit.before.archive, undefined);
+  assert.equal(audit.after.archive, undefined);
+  assert.ok(audit.occurredAt instanceof Date);
+  assert.equal(audit.idempotencyRecordId, undefined);
+  assert.equal(await MemberIdempotency.countDocuments({}), 0);
+});
+
+test('restoration is Owner-only and rejects invalid, expired, revoked, deactivated, and unsupported sessions', async () => {
+  const member = await createMemberFixture(1, { isArchived: true });
+  const receptionist = await createStaffSession({ role: 'receptionist' });
+  await assert.rejects(
+    restoreMember({ memberId: member.memberId, actorSessionToken: receptionist.sessionToken }),
+    (error) => error.code === 'NOT_AUTHORIZED',
+  );
+
+  const expired = await createStaffSession({ expired: true });
+  const revoked = await createStaffSession({ revoked: true });
+  const deactivated = await createStaffSession({ status: 'deactivated' });
+  const unsupportedRoleToken = await createStaffWithUnsupportedRole();
+  for (const actorSessionToken of [
+    'invalid-session-token',
+    expired.sessionToken,
+    revoked.sessionToken,
+    deactivated.sessionToken,
+  ]) {
+    await assert.rejects(
+      restoreMember({ memberId: member.memberId, actorSessionToken }),
+      (error) => error.code === 'SESSION_INVALID',
+    );
+  }
+  await assert.rejects(
+    restoreMember({ memberId: member.memberId, actorSessionToken: unsupportedRoleToken }),
+    (error) => error.code === 'NOT_AUTHORIZED',
+  );
+  assert.equal((await Member.findById(member._id).lean()).isArchived, true);
+  assert.equal(await MemberAuditEvent.countDocuments({ action: 'member.restored' }), 0);
+});
+
+test('returns not-found and duplicate-restore conflicts and rejects malformed archived state', async () => {
+  const owner = await createStaffSession();
+  await assert.rejects(
+    restoreMember({ memberId: 'GYM-9999', actorSessionToken: owner.sessionToken }),
+    (error) => error instanceof AppError
+      && error.code === 'MEMBER_NOT_FOUND'
+      && error.statusCode === 404,
+  );
+
+  const active = await createMemberFixture(1);
+  await assert.rejects(
+    restoreMember({
+      memberId: active.memberId,
+      actorSessionToken: owner.sessionToken,
+      reason: 'Unsupported restoration reason input.',
+    }),
+    (error) => error instanceof AppError && error.code === 'INVALID_INPUT',
+  );
+  await assert.rejects(
+    restoreMember({ memberId: active.memberId, actorSessionToken: owner.sessionToken }),
+    (error) => error instanceof AppError
+      && error.code === 'MEMBER_ALREADY_RESTORED'
+      && error.statusCode === 409,
+  );
+
+  const invalidArchived = await createMemberFixture(2, { isArchived: true });
+  await Member.collection.updateOne(
+    { _id: invalidArchived._id },
+    { $set: { archivedBy: null } },
+  );
+  await assert.rejects(
+    restoreMember({ memberId: invalidArchived.memberId, actorSessionToken: owner.sessionToken }),
+    (error) => error instanceof AppError
+      && error.code === 'MEMBER_DATA_INVALID'
+      && error.statusCode === 500,
+  );
+  const unchanged = await Member.findById(invalidArchived._id).lean();
+  assert.equal(unchanged.isArchived, true);
+  assert.equal(unchanged.archivedBy, null);
+  assert.equal(await MemberAuditEvent.countDocuments({ action: 'member.restored' }), 0);
+});
+
+test('restoration rolls back on audit failure and Member version conflict', async () => {
+  const owner = await createStaffSession();
+  const member = await createMemberFixture(1, { isArchived: true });
+  const originalCreate = MemberAuditEvent.create;
+  MemberAuditEvent.create = async () => {
+    throw new Error('Injected restoration audit failure.');
+  };
+  try {
+    await assert.rejects(
+      restoreMember({ memberId: member.memberId, actorSessionToken: owner.sessionToken }),
+      /Injected restoration audit failure/,
+    );
+  } finally {
+    MemberAuditEvent.create = originalCreate;
+  }
+  let stored = await Member.findById(member._id).lean();
+  assert.equal(stored.isArchived, true);
+  assert.equal(stored.__v, member.__v);
+  assert.equal(stored.archiveHistory.length, 0);
+  assert.equal(await MemberAuditEvent.countDocuments({ action: 'member.restored' }), 0);
+
+  const originalUpdateOne = Member.updateOne;
+  Member.updateOne = async () => ({ matchedCount: 0 });
+  try {
+    await assert.rejects(
+      restoreMember({ memberId: member.memberId, actorSessionToken: owner.sessionToken }),
+      (error) => error instanceof AppError && error.code === 'CONCURRENT_MODIFICATION',
+    );
+  } finally {
+    Member.updateOne = originalUpdateOne;
+  }
+  stored = await Member.findById(member._id).lean();
+  assert.equal(stored.isArchived, true);
+  assert.equal(stored.__v, member.__v);
+  assert.equal(await MemberAuditEvent.countDocuments({ action: 'member.restored' }), 0);
+});
+
+test('concurrent restorations produce one restoration transition and audit event', async () => {
+  const owner = await createStaffSession();
+  const member = await createMemberFixture(1, { isArchived: true });
+  const input = { memberId: member.memberId, actorSessionToken: owner.sessionToken };
+  const outcomes = await Promise.allSettled([
+    restoreMember(input),
+    restoreMember({ ...input }),
+  ]);
+  assert.equal(outcomes.filter(({ status }) => status === 'fulfilled').length, 1);
+  const rejected = outcomes.find(({ status }) => status === 'rejected');
+  assert.ok(rejected);
+  assert.ok([
+    'MEMBER_ALREADY_RESTORED',
+    'CONCURRENT_MODIFICATION',
+  ].includes(rejected.reason.code));
+
+  const restored = await Member.findById(member._id).lean();
+  assert.equal(restored.isArchived, false);
+  assert.equal(restored.__v, member.__v + 1);
+  assert.equal(restored.archiveHistory.length, 1);
+  assert.equal(restored.archiveHistory[0].action, 'restored');
+  assert.equal(await MemberAuditEvent.countDocuments({
+    member: member._id,
+    action: 'member.restored',
+  }), 1);
 });
 
 test('Owner and Receptionist can read Member records and payment history through fenced sessions', async () => {
