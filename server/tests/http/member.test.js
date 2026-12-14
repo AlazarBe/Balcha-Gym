@@ -25,6 +25,7 @@ import { createApp } from '../../src/app.js';
 import { createLogger } from '../../src/utils/logger.js';
 import { createRateLimiter } from '../../src/services/rateLimitService.js';
 import { hashPassword } from '../../src/services/passwordService.js';
+import { toAddisDateKey } from '../../src/utils/addisDate.js';
 
 const ORIGIN = 'http://127.0.0.1:4174';
 const PASSWORD = 'Correct Member HTTP Password 2026';
@@ -148,12 +149,19 @@ function assertMemberDto(member) {
     'balanceDueCents',
     'emergencyContact',
     'expiryDate',
+    'freezeHistory',
+    'freezeHistoryReviewReason',
+    'freezeState',
     'fullName',
+    'hasMalformedFreeze',
     'historicalUnpaidDebtCents',
     'isArchived',
+    'isFrozen',
     'joinDate',
+    'malformedFreezeReason',
     'memberId',
     'memberVersion',
+    'needsFreezeHistoryReview',
     'phone',
     'photoUrl',
     'plan',
@@ -439,6 +447,145 @@ test('archive remains compatible and restore does not reassign released lockers'
   }), 1);
   assertSafeResponse(archived, owner.sessionToken);
   assertSafeResponse(restored, owner.sessionToken);
+});
+
+test('freezes and unfreezes through authenticated Member routes with consistent DTOs', async () => {
+  const owner = await createLoggedInStaff('owner');
+  const receptionist = await createLoggedInStaff('receptionist');
+  const member = await createMember({ expiryDate: '2030-01-01' });
+  const date = toAddisDateKey(new Date());
+
+  const frozen = await mutation(
+    receptionist,
+    'post',
+    `/api/members/${member.memberId}/freeze`,
+    { reason: 'Travel', date },
+  );
+  assert.equal(frozen.status, 200, JSON.stringify(frozen.body));
+  assertMemberDto(frozen.body.data);
+  assert.equal(frozen.body.data.isFrozen, true);
+  assert.equal(frozen.body.data.freezeState.frozenBy.id, receptionist.staff._id.toString());
+  assert.equal(frozen.body.data.expiryDate, member.expiryDate);
+  assertSafeResponse(frozen, receptionist.sessionToken);
+
+  const duplicate = await mutation(
+    owner,
+    'post',
+    `/api/members/${member.memberId}/freeze`,
+    { reason: 'Second freeze' },
+  );
+  assert.equal(duplicate.status, 409);
+  assert.equal(duplicate.body.error.code, 'MEMBER_ALREADY_FROZEN');
+
+  const detail = await owner.agent.get(`/api/members/${member.memberId}`);
+  const list = await owner.agent.get('/api/members');
+  assert.deepEqual(detail.body.data.freezeState, frozen.body.data.freezeState);
+  assert.deepEqual(
+    list.body.data.members.find((row) => row.memberId === member.memberId).freezeState,
+    frozen.body.data.freezeState,
+  );
+
+  const unfrozen = await mutation(
+    owner,
+    'post',
+    `/api/members/${member.memberId}/unfreeze`,
+    { date },
+  );
+  assert.equal(unfrozen.status, 200, JSON.stringify(unfrozen.body));
+  assertMemberDto(unfrozen.body.data);
+  assert.equal(unfrozen.body.data.isFrozen, false);
+  assert.equal(unfrozen.body.data.expiryDate, member.expiryDate);
+  assert.equal(unfrozen.body.data.freezeHistory.length, 1);
+  assert.equal(unfrozen.body.data.freezeHistory[0].daysExtended, 0);
+  assert.equal(unfrozen.body.data.freezeHistory[0].unfrozenBy.id, owner.staff._id.toString());
+  assert.equal(
+    Object.hasOwn(unfrozen.body.data.freezeHistory[0], 'preservedLegacyFreezeState'),
+    false,
+  );
+  assertSafeResponse(unfrozen, owner.sessionToken);
+});
+
+test('Owner-only malformed freeze recovery preserves legacy data and review state', async () => {
+  const owner = await createLoggedInStaff('owner');
+  const receptionist = await createLoggedInStaff('receptionist');
+  const member = await createMember({ expiryDate: '2030-01-01' });
+  const legacyState = {
+    isFrozen: true,
+    frozenDateKey: 'invalid',
+    legacyNote: 'Do not discard',
+  };
+  await Member.collection.updateOne(
+    { _id: member._id },
+    { $set: { isFrozen: true, freezeState: legacyState } },
+  );
+
+  const denied = await mutation(
+    receptionist,
+    'post',
+    `/api/members/${member.memberId}/freeze-recovery`,
+    { note: 'Recovery attempt' },
+  );
+  assert.equal(denied.status, 403);
+  assert.equal(denied.body.error.code, 'NOT_AUTHORIZED');
+
+  const recovered = await mutation(
+    owner,
+    'post',
+    `/api/members/${member.memberId}/freeze-recovery`,
+    { note: 'Verified original record.' },
+  );
+  assert.equal(recovered.status, 200, JSON.stringify(recovered.body));
+  assertMemberDto(recovered.body.data);
+  assert.equal(recovered.body.data.isFrozen, false);
+  assert.equal(recovered.body.data.needsFreezeHistoryReview, true);
+  assert.equal(recovered.body.data.freezeHistory[0].daysExtended, 0);
+  assert.equal(recovered.body.data.expiryDate, member.expiryDate);
+  assert.equal(
+    Object.hasOwn(recovered.body.data.freezeHistory[0], 'preservedLegacyFreezeState'),
+    false,
+  );
+  const stored = await Member.collection.findOne({ _id: member._id });
+  assert.deepEqual(stored.freezeHistory[0].preservedLegacyFreezeState, legacyState);
+  assert.equal(stored.isFrozen, undefined);
+  assert.equal(await MemberAuditEvent.countDocuments({
+    member: member._id,
+    action: 'member.freeze_recovered',
+  }), 1);
+  assertSafeResponse(recovered, owner.sessionToken);
+});
+
+test('freeze endpoints reject caller identity, timestamps, invalid dates, and missing CSRF/Origin', async () => {
+  const owner = await createLoggedInStaff('owner');
+  const member = await createMember({ expiryDate: '2030-01-01' });
+  const path = `/api/members/${member.memberId}/freeze`;
+
+  for (const body of [
+    { reason: 'Travel', actorStaffId: String(owner.staff._id) },
+    { reason: 'Travel', frozenAt: new Date().toISOString() },
+    { reason: 'Travel', date: '2026-02-30' },
+    { reason: '   ' },
+  ]) {
+    const response = await mutation(owner, 'post', path, body);
+    assert.equal(response.status, 400, JSON.stringify(response.body));
+    assert.ok(['VALIDATION_ERROR', 'INVALID_INPUT'].includes(response.body.error.code));
+  }
+
+  const missingCsrf = await owner.agent
+    .post(path)
+    .set('Origin', ORIGIN)
+    .set('Content-Type', 'application/json')
+    .send({ reason: 'Travel' });
+  assert.equal(missingCsrf.status, 403);
+  assert.equal(missingCsrf.body.error.code, 'CSRF_INVALID');
+
+  const missingOrigin = await owner.agent
+    .post(path)
+    .set('X-CSRF-Token', owner.csrfToken)
+    .set('Content-Type', 'application/json')
+    .send({ reason: 'Travel' });
+  assert.equal(missingOrigin.status, 403);
+  assert.equal(missingOrigin.body.error.code, 'ORIGIN_REJECTED');
+  assert.equal((await Member.findById(member._id).lean()).freezeState, null);
 });
 
 test('rejects invalid keys, protected fields, invalid queries, and malformed identifiers', async () => {

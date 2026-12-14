@@ -60,6 +60,84 @@ function castJavaScriptDate(value) {
   return new Date(timestamp);
 }
 
+const freezeActorResponseSchema = new Schema({
+  id: { type: String, required: true, trim: true, maxlength: 128 },
+  name: { type: String, required: true, trim: true, maxlength: 120 },
+  role: { type: String, required: true, enum: ['owner', 'receptionist'] },
+}, { _id: false, strict: 'throw' });
+for (const path of ['id', 'name', 'role']) {
+  freezeActorResponseSchema.path(path).castFunction(castJavaScriptString);
+}
+
+const freezeStateResponseSchema = new Schema({
+  frozenAt: { type: Date, default: null },
+  frozenDateKey: {
+    type: String,
+    default: null,
+    validate: (value) => value === null || isValidDateOnly(value),
+  },
+  reason: { type: String, default: null, maxlength: 500 },
+  frozenBy: { type: freezeActorResponseSchema, default: null },
+  originalExpiryDate: {
+    type: String,
+    default: null,
+    validate: (value) => value === null || isValidDateOnly(value),
+  },
+}, { _id: false, strict: 'throw' });
+for (const path of ['frozenDateKey', 'reason', 'originalExpiryDate']) {
+  freezeStateResponseSchema.path(path).castFunction(castNullableJavaScriptString);
+}
+
+const freezeHistoryResponseSchema = new Schema({
+  id: { type: String, default: null, maxlength: 128 },
+  frozenAt: { type: Date, default: null },
+  frozenDateKey: {
+    type: String,
+    default: null,
+    validate: (value) => value === null || isValidDateOnly(value),
+  },
+  frozenBy: { type: freezeActorResponseSchema, default: null },
+  reason: { type: String, default: null, maxlength: 500 },
+  unfrozenAt: { type: Date, default: null },
+  unfrozenDateKey: {
+    type: String,
+    default: null,
+    validate: (value) => value === null || isValidDateOnly(value),
+  },
+  unfrozenBy: { type: freezeActorResponseSchema, default: null },
+  daysExtended: {
+    type: Number,
+    default: null,
+    min: 0,
+    validate: (value) => value === null || Number.isSafeInteger(value),
+  },
+  previousExpiryDate: {
+    type: String,
+    default: null,
+    validate: (value) => value === null || isValidDateOnly(value),
+  },
+  newExpiryDate: {
+    type: String,
+    default: null,
+    validate: (value) => value === null || isValidDateOnly(value),
+  },
+  closedOnArchive: { type: Boolean, required: true, default: false },
+  recoveredFromMalformedState: { type: Boolean, required: true, default: false },
+  requiresFreezeReview: { type: Boolean, required: true, default: false },
+  recoveryNote: { type: String, default: null, maxlength: 500 },
+}, { _id: false, strict: 'throw' });
+for (const path of [
+  'id',
+  'frozenDateKey',
+  'reason',
+  'unfrozenDateKey',
+  'previousExpiryDate',
+  'newExpiryDate',
+  'recoveryNote',
+]) {
+  freezeHistoryResponseSchema.path(path).castFunction(castNullableJavaScriptString);
+}
+
 const memberResponseSchema = new Schema({
   memberId: {
     type: String,
@@ -124,6 +202,13 @@ const memberResponseSchema = new Schema({
     validate: Number.isSafeInteger,
   },
   isArchived: { type: Boolean, required: true },
+  isFrozen: { type: Boolean, required: true, default: false },
+  freezeState: { type: freezeStateResponseSchema, default: null },
+  freezeHistory: { type: [freezeHistoryResponseSchema], default: [] },
+  hasMalformedFreeze: { type: Boolean, required: true, default: false },
+  malformedFreezeReason: { type: String, default: null, maxlength: 500 },
+  needsFreezeHistoryReview: { type: Boolean, required: true, default: false },
+  freezeHistoryReviewReason: { type: String, default: null, maxlength: 500 },
 }, {
   _id: false,
   strict: 'throw',
@@ -150,6 +235,16 @@ for (const path of [
 }
 memberResponseSchema.path('photoUrl').castFunction(castNullableJavaScriptString);
 memberResponseSchema.path('isArchived').castFunction(castJavaScriptBoolean);
+for (const path of [
+  'isFrozen',
+  'hasMalformedFreeze',
+  'needsFreezeHistoryReview',
+]) {
+  memberResponseSchema.path(path).castFunction(castJavaScriptBoolean);
+}
+for (const path of ['malformedFreezeReason', 'freezeHistoryReviewReason']) {
+  memberResponseSchema.path(path).castFunction(castNullableJavaScriptString);
+}
 for (const path of ['address', 'emergencyContact']) {
   memberResponseSchema.path(path).checkRequired = (value) => typeof value === 'string';
 }

@@ -31,6 +31,9 @@ const ACTIONS = [
   'member.renewed',
   'member.archived',
   'member.restored',
+  'member.frozen',
+  'member.unfrozen',
+  'member.freeze_recovered',
 ];
 
 function contactSnapshot() {
@@ -68,6 +71,50 @@ function paymentDetails() {
 
 function capturedValue(value) {
   return { status: 'value', value };
+}
+
+function emptyFreezeSnapshot({ historyCount = 0, latestHistoryEntryId = null, review = false } = {}) {
+  return {
+    state: { status: 'absent', source: 'null', fields: null },
+    legacyIsFrozen: { status: 'missing' },
+    historySource: 'array',
+    historyCount: capturedValue(historyCount),
+    latestHistoryEntryId: latestHistoryEntryId === null
+      ? { status: 'null' }
+      : capturedValue(latestHistoryEntryId),
+    reviewRequired: capturedValue(review),
+    reviewReason: { status: 'null' },
+  };
+}
+
+function activeFreezeSnapshot({
+  frozenDateKey = '2026-06-01',
+  frozenAt = new Date('2026-06-01T10:00:00.000Z'),
+  originalExpiryDate = '2026-07-01',
+  reason = 'Test freeze',
+  frozenBy = archiveActor(),
+  historyCount = 0,
+} = {}) {
+  return {
+    state: {
+      status: 'valid',
+      source: 'object',
+      fields: {
+        frozenAt: capturedValue(frozenAt),
+        frozenDateKey: capturedValue(frozenDateKey),
+        originalExpiryDate: capturedValue(originalExpiryDate),
+        reason: capturedValue(reason),
+        frozenBy: capturedValue(frozenBy),
+        unknownFieldsPresent: false,
+      },
+    },
+    legacyIsFrozen: { status: 'missing' },
+    historySource: 'array',
+    historyCount: capturedValue(historyCount),
+    latestHistoryEntryId: { status: 'null' },
+    reviewRequired: capturedValue(false),
+    reviewReason: { status: 'null' },
+  };
 }
 
 function archiveActor() {
@@ -125,10 +172,12 @@ function noFreezeArchiveSnapshot({ isArchived = false, reviewRequired = false, r
 function validEvent(action = 'member.contact_updated', overrides = {}) {
   const member = new mongoose.Types.ObjectId();
   const actorStaffId = new mongoose.Types.ObjectId();
+  const actorSnapshot = { id: actorStaffId.toHexString(), name: 'Owner One', role: 'owner' };
   let before;
   let after;
   let memberVersionBefore = 4;
   let memberVersionAfter = 5;
+  let freezeTransition;
 
   if (action === 'member.registered') {
     before = null;
@@ -147,6 +196,62 @@ function validEvent(action = 'member.contact_updated', overrides = {}) {
       membership: { ...membershipSnapshot(), isArchived: true },
       archive: noFreezeArchiveSnapshot({ isArchived: true }),
     };
+  } else if (action === 'member.frozen') {
+    before = {
+      membership: membershipSnapshot(),
+      freeze: emptyFreezeSnapshot(),
+    };
+    after = {
+      membership: membershipSnapshot(),
+      freeze: activeFreezeSnapshot({ frozenBy: actorSnapshot }),
+    };
+    freezeTransition = {
+      dateKey: '2026-06-01',
+      historyEntryId: null,
+      daysExtended: 0,
+      previousExpiryDate: '2026-07-01',
+      newExpiryDate: '2026-07-01',
+    };
+  } else if (action === 'member.unfrozen') {
+    before = {
+      membership: membershipSnapshot(),
+      freeze: activeFreezeSnapshot(),
+    };
+    after = {
+      membership: { ...membershipSnapshot(), expiryDate: '2026-07-08' },
+      freeze: emptyFreezeSnapshot({ historyCount: 1, latestHistoryEntryId: 'frz-test-1' }),
+    };
+    freezeTransition = {
+      dateKey: '2026-06-08',
+      historyEntryId: 'frz-test-1',
+      daysExtended: 7,
+      previousExpiryDate: '2026-07-01',
+      newExpiryDate: '2026-07-08',
+    };
+  } else if (action === 'member.freeze_recovered') {
+    before = {
+      membership: membershipSnapshot(),
+      freeze: {
+        ...emptyFreezeSnapshot(),
+        legacyIsFrozen: capturedValue(true),
+        historySource: 'invalid',
+        historyCount: { status: 'invalid' },
+        latestHistoryEntryId: { status: 'invalid' },
+      },
+    };
+    after = {
+      membership: membershipSnapshot(),
+      freeze: {
+        ...emptyFreezeSnapshot({ historyCount: 1, latestHistoryEntryId: 'frz-rec-test-1', review: true }),
+      },
+    };
+    freezeTransition = {
+      dateKey: '2026-06-08',
+      historyEntryId: 'frz-rec-test-1',
+      daysExtended: 0,
+      previousExpiryDate: '2026-07-01',
+      newExpiryDate: '2026-07-01',
+    };
   } else {
     before = { membership: membershipSnapshot() };
     after = { membership: { ...membershipSnapshot(), isArchived: action === 'member.archived' } };
@@ -156,12 +261,15 @@ function validEvent(action = 'member.contact_updated', overrides = {}) {
     member,
     memberIdSnapshot: 'GYM-0001',
     actorStaffId,
-    actorSnapshot: { id: actorStaffId.toHexString(), name: 'Owner One', role: 'owner' },
+    actorSnapshot,
     action,
     memberVersionBefore,
     memberVersionAfter,
     before,
     after,
+    ...(freezeTransition ? { freezeTransition } : {}),
+    ...(['member.frozen', 'member.unfrozen'].includes(action) ? { reason: 'Test freeze' } : {}),
+    ...(action === 'member.freeze_recovered' ? { reason: 'Verified legacy state.' } : {}),
     ...(action === 'member.renewed' ? { paymentDetails: paymentDetails() } : {}),
     ...overrides,
   };
@@ -193,6 +301,40 @@ test('creates valid events for every approved action', async () => {
   assert.equal(await MemberAuditEvent.countDocuments(), ACTIONS.length);
   assert.equal(MemberAuditEvent.schema.options.versionKey, false);
   assert.equal(MemberAuditEvent.schema.options.strict, 'throw');
+});
+
+test('cross-validates freeze, unfreeze, and malformed recovery audit transitions', async () => {
+  const wrongExtension = validEvent('member.unfrozen');
+  wrongExtension.freezeTransition.daysExtended = 6;
+  await assertInvalidEvent(wrongExtension, /exact completed period and extension/i);
+
+  const wrongHistoryLink = validEvent('member.unfrozen');
+  wrongHistoryLink.freezeTransition.historyEntryId = 'different-entry';
+  await assertInvalidEvent(wrongHistoryLink, /exact completed period and extension/i);
+
+  const changedExpiryDuringFreeze = validEvent('member.frozen');
+  changedExpiryDuringFreeze.after.membership.expiryDate = '2026-07-02';
+  await assertInvalidEvent(changedExpiryDuringFreeze, /unchanged-expiry freeze/i);
+
+  const recoveryWithExtension = validEvent('member.freeze_recovered');
+  recoveryWithExtension.freezeTransition.newExpiryDate = '2026-07-02';
+  await assertInvalidEvent(recoveryWithExtension, /preserve expiry/i);
+
+  const validRecoveryWithoutLegacyFlag = validEvent('member.freeze_recovered');
+  validRecoveryWithoutLegacyFlag.before.freeze.state = {
+    status: 'malformed',
+    source: 'object',
+    fields: {
+      frozenAt: { status: 'missing' },
+      frozenDateKey: { status: 'invalid' },
+      originalExpiryDate: { status: 'missing' },
+      reason: { status: 'missing' },
+      frozenBy: { status: 'missing' },
+      unknownFieldsPresent: true,
+    },
+  };
+  validRecoveryWithoutLegacyFlag.before.freeze.legacyIsFrozen = { status: 'missing' };
+  await assert.doesNotReject(() => new MemberAuditEvent(validRecoveryWithoutLegacyFlag).validate());
 });
 
 test('requires all attribution, version, and before/after fields', async () => {
@@ -274,6 +416,7 @@ test('uses strict root and nested allowlists', async () => {
   assert.equal(MemberAuditEvent.schema.path('before').schema.path('contact').schema.options.strict, 'throw');
   assert.equal(MemberAuditEvent.schema.path('before').schema.path('membership').schema.options.strict, 'throw');
   assert.equal(MemberAuditEvent.schema.path('before').schema.path('archive').schema.options.strict, 'throw');
+  assert.equal(MemberAuditEvent.schema.path('before').schema.path('freeze').schema.options.strict, 'throw');
 
   const unknownRoot = validEvent();
   unknownRoot.unexpected = true;
@@ -1231,6 +1374,10 @@ test('rejects archive fields on non-archive actions and unknown archive nested f
   const unknownFreezeField = validEvent('member.archived');
   unknownFreezeField.after.archive.freeze.extra = true;
   await assertInvalidEvent(unknownFreezeField, /strictmodeerror|strict mode/i);
+
+  const unknownTransitionField = validEvent('member.frozen');
+  unknownTransitionField.after.freeze.unexpected = true;
+  await assertInvalidEvent(unknownTransitionField, /strictmodeerror|strict mode/i);
 
   const unknownFieldsObject = validEvent('member.archived');
   unknownFieldsObject.after.archive.freeze.state.fields = {

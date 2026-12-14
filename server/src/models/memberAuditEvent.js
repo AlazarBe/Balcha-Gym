@@ -11,6 +11,9 @@ const MEMBER_AUDIT_ACTIONS = [
   'member.renewed',
   'member.archived',
   'member.restored',
+  'member.frozen',
+  'member.unfrozen',
+  'member.freeze_recovered',
 ];
 
 function isValidDateOnly(value) {
@@ -334,6 +337,261 @@ freezeStateSnapshotSchema.pre('validate', function validateFreezeState() {
   }
 });
 
+const freezeTransitionStateSchema = new Schema({
+  status: {
+    type: String,
+    required: true,
+    enum: ['absent', 'valid', 'malformed'],
+  },
+  source: {
+    type: String,
+    required: true,
+    enum: ['object', 'null', 'missing', 'invalid'],
+  },
+  fields: { type: freezeStateFieldsSchema, default: null },
+}, { _id: false, strict: 'throw' });
+
+freezeTransitionStateSchema.pre('validate', function validateFreezeTransitionState() {
+  const fieldsPresent = this.fields !== null && this.fields !== undefined;
+  const captures = fieldsPresent
+    ? [
+        this.fields.frozenAt,
+        this.fields.frozenDateKey,
+        this.fields.originalExpiryDate,
+        this.fields.reason,
+        this.fields.frozenBy,
+      ]
+    : [];
+  const validFields = fieldsPresent
+    && captures.every((capture) => capture?.status === 'value')
+    && this.fields.unknownFieldsPresent === false;
+
+  if (this.status === 'valid' && (this.source !== 'object' || !validFields)) {
+    this.invalidate('fields', 'Valid freeze transition state requires complete canonical freeze fields.');
+  } else if (this.status === 'absent') {
+    if (!['null', 'missing'].includes(this.source) || fieldsPresent) {
+      this.invalidate('source', 'Absent freeze transition state must be null or missing.');
+    }
+  } else if (this.status === 'malformed') {
+    if (this.source === 'object') {
+      if (!fieldsPresent || validFields) {
+        this.invalidate('fields', 'Malformed object freeze state requires malformed fields.');
+      }
+    } else if (fieldsPresent) {
+      this.invalidate('fields', 'Non-object malformed freeze state must not contain fields.');
+    }
+  }
+});
+
+const freezeTransitionSnapshotSchema = new Schema({
+  state: { type: freezeTransitionStateSchema, required: true },
+  legacyIsFrozen: { type: capturedBooleanSchema, required: true },
+  historySource: {
+    type: String,
+    required: true,
+    enum: ['array', 'missing', 'null', 'invalid'],
+  },
+  historyCount: { type: capturedNumberSchema, required: true },
+  latestHistoryEntryId: { type: capturedStringSchema, required: true },
+  reviewRequired: { type: capturedBooleanSchema, required: true },
+  reviewReason: { type: capturedStringSchema, required: true },
+}, { _id: false, strict: 'throw' });
+
+const freezeTransitionDetailsSchema = new Schema({
+  dateKey: {
+    type: String,
+    required: true,
+    validate: {
+      validator: isValidDateOnly,
+      message: 'Freeze transition dateKey must be a valid YYYY-MM-DD date.',
+    },
+  },
+  historyEntryId: { type: String, default: null, trim: true, maxlength: 128 },
+  daysExtended: { type: Number, required: true, min: 0, validate: Number.isSafeInteger },
+  previousExpiryDate: {
+    type: String,
+    required: true,
+    validate: {
+      validator: isValidDateOnly,
+      message: 'Previous expiry must be a valid YYYY-MM-DD date.',
+    },
+  },
+  newExpiryDate: {
+    type: String,
+    required: true,
+    validate: {
+      validator: isValidDateOnly,
+      message: 'New expiry must be a valid YYYY-MM-DD date.',
+    },
+  },
+}, { _id: false, strict: 'throw' });
+
+freezeTransitionDetailsSchema.path('dateKey').castFunction(castJavaScriptString);
+freezeTransitionDetailsSchema.path('historyEntryId').castFunction(castNullableJavaScriptString);
+freezeTransitionDetailsSchema.path('daysExtended').castFunction(castJavaScriptNumber);
+for (const path of ['previousExpiryDate', 'newExpiryDate']) {
+  freezeTransitionDetailsSchema.path(path).castFunction(castJavaScriptString);
+}
+
+function addCalendarDays(value, days) {
+  const [year, month, day] = value.split('-').map(Number);
+  const result = new Date(0);
+  result.setUTCHours(0, 0, 0, 0);
+  result.setUTCFullYear(year, month - 1, day + days);
+  return [
+    String(result.getUTCFullYear()).padStart(4, '0'),
+    String(result.getUTCMonth() + 1).padStart(2, '0'),
+    String(result.getUTCDate()).padStart(2, '0'),
+  ].join('-');
+}
+
+function calendarDaysBetween(later, earlier) {
+  const toMilliseconds = (value) => {
+    const [year, month, day] = value.split('-').map(Number);
+    const date = new Date(0);
+    date.setUTCHours(0, 0, 0, 0);
+    date.setUTCFullYear(year, month - 1, day);
+    return date.getTime();
+  };
+  return (toMilliseconds(later) - toMilliseconds(earlier)) / 86_400_000;
+}
+
+function capturedValue(capture) {
+  return capture?.status === 'value' ? capture.value : undefined;
+}
+
+function capturedCount(capture) {
+  if (capture?.status === 'value') return capture.value;
+  if (capture?.status === 'missing') return 0;
+  return null;
+}
+
+function freezeTransitionSnapshotValid(snapshot) {
+  return snapshot?.freeze
+    && snapshot.freeze.state
+    && snapshot.freeze.legacyIsFrozen
+    && snapshot.freeze.historySource
+    && snapshot.freeze.historyCount
+    && snapshot.freeze.latestHistoryEntryId
+    && snapshot.freeze.reviewRequired
+    && snapshot.freeze.reviewReason;
+}
+
+function validateFreezeTransitionEvent(event) {
+  const details = event.freezeTransition;
+  if (!details) {
+    event.invalidate('freezeTransition', 'Freeze transition details are required.');
+    return;
+  }
+  for (const [field, snapshot] of [['before', event.before], ['after', event.after]]) {
+    if (
+      !snapshot?.membership
+      || snapshot.contact
+      || snapshot.archive
+      || !freezeTransitionSnapshotValid(snapshot)
+    ) {
+      event.invalidate(field, 'Freeze events require membership and freeze snapshots only.');
+    }
+  }
+  if (event.memberVersionAfter !== event.memberVersionBefore + 1) {
+    event.invalidate('memberVersionAfter', 'Freeze transitions must increment Member version exactly once.');
+  }
+  if (!event.reason || !event.reason.trim()) {
+    event.invalidate('reason', 'Freeze transitions require a reason or recovery note.');
+  }
+  if (!isValidDateOnly(details.dateKey)) {
+    event.invalidate('freezeTransition.dateKey', 'Freeze transition date key is invalid.');
+    return;
+  }
+
+  const before = event.before;
+  const after = event.after;
+  const beforeFreeze = before?.freeze;
+  const afterFreeze = after?.freeze;
+  const beforeFields = beforeFreeze?.state?.fields;
+  const afterFields = afterFreeze?.state?.fields;
+  const beforeFrozenDate = capturedValue(beforeFields?.frozenDateKey);
+  const beforeOriginalExpiry = capturedValue(beforeFields?.originalExpiryDate);
+  const afterFrozenDate = capturedValue(afterFields?.frozenDateKey);
+  const afterOriginalExpiry = capturedValue(afterFields?.originalExpiryDate);
+  const beforeLegacyFrozen = capturedValue(beforeFreeze?.legacyIsFrozen);
+  const afterLegacyFrozen = capturedValue(afterFreeze?.legacyIsFrozen);
+  const beforeCount = capturedCount(beforeFreeze?.historyCount);
+  const afterCount = capturedCount(afterFreeze?.historyCount);
+  const afterEntryId = capturedValue(afterFreeze?.latestHistoryEntryId);
+
+  if (event.action === 'member.frozen') {
+    if (
+      beforeFreeze?.state?.status !== 'absent'
+      || beforeLegacyFrozen === true
+      || afterFreeze?.state?.status !== 'valid'
+      || afterFrozenDate !== details.dateKey
+      || afterOriginalExpiry !== before.membership?.expiryDate
+      || before.membership?.expiryDate !== after.membership?.expiryDate
+      || details.previousExpiryDate !== before.membership?.expiryDate
+      || details.newExpiryDate !== before.membership?.expiryDate
+      || details.daysExtended !== 0
+      || details.historyEntryId !== null
+      || capturedValue(afterFields?.reason) !== event.reason
+      || capturedValue(afterFields?.frozenBy)?.id !== event.actorSnapshot?.id
+      || beforeCount !== afterCount
+    ) {
+      event.invalidate('freezeTransition', 'Freeze event snapshots do not describe an unchanged-expiry freeze.');
+    }
+    return;
+  }
+
+  if (event.action === 'member.unfrozen') {
+    const expectedDays = beforeFrozenDate
+      ? calendarDaysBetween(details.dateKey, beforeFrozenDate)
+      : Number.NaN;
+    if (
+      beforeFreeze?.state?.status !== 'valid'
+      || afterFreeze?.state?.status !== 'absent'
+      || afterLegacyFrozen === true
+      || !details.historyEntryId
+      || !Number.isSafeInteger(expectedDays)
+      || expectedDays < 0
+      || details.daysExtended !== expectedDays
+      || details.previousExpiryDate !== beforeOriginalExpiry
+      || details.previousExpiryDate !== before.membership?.expiryDate
+      || details.newExpiryDate !== addCalendarDays(details.previousExpiryDate, expectedDays)
+      || details.newExpiryDate !== after.membership?.expiryDate
+      || details.dateKey < beforeFrozenDate
+      || beforeCount === null
+      || afterCount !== beforeCount + 1
+      || afterFreeze?.historySource !== 'array'
+      || afterEntryId !== details.historyEntryId
+      || event.reason !== capturedValue(beforeFields?.reason)
+    ) {
+      event.invalidate('freezeTransition', 'Unfreeze event does not match the exact completed period and extension.');
+    }
+    return;
+  }
+
+  const malformedBefore = beforeFreeze?.state?.status === 'malformed'
+    || beforeLegacyFrozen === true;
+  const validBefore = beforeFreeze?.state?.status === 'valid';
+  if (
+    !malformedBefore
+    || validBefore
+    || afterFreeze?.state?.status !== 'absent'
+    || afterLegacyFrozen === true
+    || afterFreeze?.reviewRequired?.status !== 'value'
+    || afterFreeze.reviewRequired.value !== true
+    || !details.historyEntryId
+    || details.daysExtended !== 0
+    || details.previousExpiryDate !== details.newExpiryDate
+    || details.previousExpiryDate !== before.membership?.expiryDate
+    || details.newExpiryDate !== after.membership?.expiryDate
+    || afterFreeze?.historySource !== 'array'
+    || afterEntryId !== details.historyEntryId
+    || (afterCount !== 1 && (beforeCount === null || afterCount !== beforeCount + 1))
+  ) {
+    event.invalidate('freezeTransition', 'Recovery event must preserve expiry and record an explicit reviewed recovery.');
+  }
+}
+
 const freezeCloseoutEntrySchema = new Schema({
   id: { type: String, required: true, trim: true, maxlength: 128 },
   frozenAt: { type: Date, required: true },
@@ -502,6 +760,7 @@ const memberStateSnapshotSchema = new Schema({
   contact: { type: contactSnapshotSchema },
   membership: { type: membershipSnapshotSchema },
   archive: { type: archiveSnapshotSchema },
+  freeze: { type: freezeTransitionSnapshotSchema },
 }, {
   _id: false,
   strict: 'throw',
@@ -600,6 +859,7 @@ const memberAuditEventSchema = new Schema({
   },
   before: { type: memberStateSnapshotSchema, default: undefined },
   after: { type: memberStateSnapshotSchema, required: true },
+  freezeTransition: { type: freezeTransitionDetailsSchema },
   paymentDetails: { type: paymentDetailsSchema },
   idempotencyRecordId: {
     type: Schema.Types.ObjectId,
@@ -705,6 +965,15 @@ memberAuditEventSchema.method('updateOne', rejectAuditMutation);
 memberAuditEventSchema.method('deleteOne', rejectAuditMutation);
 
 memberAuditEventSchema.pre('validate', function validateAuditEvent() {
+  const isFreezeEvent = [
+    'member.frozen',
+    'member.unfrozen',
+    'member.freeze_recovered',
+  ].includes(this.action);
+  if (!isFreezeEvent && this.freezeTransition) {
+    this.invalidate('freezeTransition', 'Freeze transition details are allowed only for freeze events.');
+  }
+
   if (this.isNew && !this.$isDefault('occurredAt')) {
     this.invalidate('occurredAt', 'occurredAt must be generated by the server.');
   }
@@ -722,8 +991,8 @@ memberAuditEventSchema.pre('validate', function validateAuditEvent() {
     if (!this.after?.contact || !this.after?.membership) {
       this.invalidate('after', 'Registration requires contact and membership snapshots.');
     }
-    if (this.after?.archive) {
-      this.invalidate('after.archive', 'Archive snapshot is allowed only for member.archived.');
+    if (this.after?.archive || this.after?.freeze) {
+      this.invalidate('after', 'Archive and freeze snapshots are not allowed for registration.');
     }
     return;
   }
@@ -732,13 +1001,18 @@ memberAuditEventSchema.pre('validate', function validateAuditEvent() {
     this.invalidate('before', 'Non-registration events require a before snapshot and version.');
   }
 
+  if (isFreezeEvent) {
+    validateFreezeTransitionEvent(this);
+    return;
+  }
+
   if (this.action === 'member.contact_updated') {
     for (const [field, snapshot] of [['before', this.before], ['after', this.after]]) {
       if (!snapshot?.contact || snapshot.membership) {
         this.invalidate(field, 'Contact updates require contact-only snapshots.');
       }
-      if (snapshot?.archive) {
-        this.invalidate(field, 'Archive snapshot is allowed only for member.archived.');
+      if (snapshot?.archive || snapshot?.freeze) {
+        this.invalidate(field, 'Archive and freeze snapshots are not allowed for contact updates.');
       }
     }
     return;
@@ -746,7 +1020,7 @@ memberAuditEventSchema.pre('validate', function validateAuditEvent() {
 
   if (this.action === 'member.archived') {
     for (const [field, snapshot] of [['before', this.before], ['after', this.after]]) {
-      if (!snapshot?.membership || snapshot.contact || !snapshot.archive) {
+      if (!snapshot?.membership || snapshot.contact || !snapshot.archive || snapshot.freeze) {
         this.invalidate(field, 'Archived events require membership and archive snapshots.');
       }
     }
@@ -958,11 +1232,8 @@ memberAuditEventSchema.pre('validate', function validateAuditEvent() {
 
   if (this.action && MEMBER_AUDIT_ACTIONS.includes(this.action)) {
     for (const [field, snapshot] of [['before', this.before], ['after', this.after]]) {
-      if (!snapshot?.membership || snapshot.contact) {
+      if (!snapshot?.membership || snapshot.contact || snapshot.archive || snapshot.freeze) {
         this.invalidate(field, 'Membership events require membership-only snapshots.');
-      }
-      if (snapshot?.archive) {
-        this.invalidate(field, 'Archive snapshot is allowed only for member.archived.');
       }
     }
   }

@@ -111,6 +111,10 @@ const freezeHistorySchema = new Schema({
   recoveredFromMalformedState: { type: Boolean, default: false },
   requiresFreezeReview: { type: Boolean, default: false },
   preservedLegacyFreezeState: { type: Schema.Types.Mixed, default: null },
+  preservedLegacyFreezeHistory: { type: Schema.Types.Mixed },
+  preservedLegacyFreezeHistoryPresent: { type: Boolean },
+  preservedLegacyIsFrozen: { type: Schema.Types.Mixed },
+  preservedLegacyIsFrozenPresent: { type: Boolean },
   recoveryNote: { type: String, trim: true, maxlength: 500, default: null },
 }, { _id: false, strict: 'throw' });
 

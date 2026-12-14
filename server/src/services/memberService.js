@@ -9,7 +9,7 @@ import {
   Payment,
 } from '../models/index.js';
 import { canonicalizeJson } from '../utils/canonicalJson.js';
-import { toAddisDateKey } from '../utils/addisDate.js';
+import { addCalendarDaysToDateOnly, isValidDateOnly, toAddisDateKey } from '../utils/addisDate.js';
 import { AuthenticationServiceError, withAuthenticationTransaction } from './authServiceUtils.js';
 import { fenceAuthenticatedSessionInTransaction } from './sessionService.js';
 
@@ -39,6 +39,11 @@ const MEMBER_READ_FIELDS = [
   'balanceDueCents',
   'historicalUnpaidDebtCents',
   'isArchived',
+  'freezeState',
+  'freezeHistory',
+  'needsFreezeHistoryReview',
+  'freezeHistoryReviewReason',
+  'isFrozen',
 ].join(' ');
 const PAYMENT_READ_FIELDS = [
   '_id',
@@ -395,6 +400,25 @@ function returnStoredResponse(record, requestFingerprint, operationName = 'regis
 }
 
 function memberResponse(member) {
+  const freezeState = member.freezeState && typeof member.freezeState === 'object'
+    ? {
+        frozenAt: safeDate(member.freezeState.frozenAt),
+        frozenDateKey: safeDateKey(member.freezeState.frozenDateKey),
+        reason: typeof member.freezeState.reason === 'string'
+          && member.freezeState.reason.length <= 500
+          ? member.freezeState.reason
+          : null,
+        frozenBy: actorSnapshotResponse(member.freezeState.frozenBy),
+        originalExpiryDate: safeDateKey(member.freezeState.originalExpiryDate),
+      }
+    : null;
+  const freezeHistory = Array.isArray(member.freezeHistory)
+    ? member.freezeHistory.map(freezeHistoryResponse)
+    : [];
+  const isFrozen = member.freezeState !== null && member.freezeState !== undefined
+    || member.isFrozen === true
+    || member.freezeState?.isFrozen === true;
+  const hasMalformedFreeze = isFrozen && !isValidActiveFreeze(member.freezeState);
   return {
     memberId: member.memberId,
     memberVersion: member.__v,
@@ -409,7 +433,66 @@ function memberResponse(member) {
     balanceDueCents: member.balanceDueCents,
     historicalUnpaidDebtCents: member.historicalUnpaidDebtCents,
     isArchived: member.isArchived,
+    isFrozen,
+    freezeState,
+    freezeHistory,
+    hasMalformedFreeze,
+    malformedFreezeReason: hasMalformedFreeze
+      ? 'Freeze flag is active without valid freeze metadata; Owner recovery required.'
+      : null,
+    needsFreezeHistoryReview: Boolean(member.needsFreezeHistoryReview),
+    freezeHistoryReviewReason: member.freezeHistoryReviewReason ?? null,
   };
+}
+
+function actorSnapshotResponse(actor) {
+  if (
+    !actor
+    || typeof actor !== 'object'
+    || typeof actor.id !== 'string'
+    || !actor.id.trim()
+    || actor.id.length > 128
+    || typeof actor.name !== 'string'
+    || !actor.name.trim()
+    || actor.name.length > 120
+    || !['owner', 'receptionist'].includes(actor.role)
+  ) {
+    return null;
+  }
+  return { id: actor.id, name: actor.name, role: actor.role };
+}
+
+function freezeHistoryResponse(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  return {
+    id: typeof entry.id === 'string' && entry.id.length <= 128 ? entry.id : null,
+    frozenAt: safeDate(entry.frozenAt),
+    frozenDateKey: safeDateKey(entry.frozenDateKey),
+    frozenBy: actorSnapshotResponse(entry.frozenBy),
+    reason: typeof entry.reason === 'string' && entry.reason.length <= 500 ? entry.reason : null,
+    unfrozenAt: safeDate(entry.unfrozenAt),
+    unfrozenDateKey: safeDateKey(entry.unfrozenDateKey),
+    unfrozenBy: actorSnapshotResponse(entry.unfrozenBy),
+    daysExtended: Number.isSafeInteger(entry.daysExtended) && entry.daysExtended >= 0
+      ? entry.daysExtended
+      : null,
+    previousExpiryDate: safeDateKey(entry.previousExpiryDate),
+    newExpiryDate: safeDateKey(entry.newExpiryDate),
+    closedOnArchive: entry.closedOnArchive === true,
+    recoveredFromMalformedState: entry.recoveredFromMalformedState === true,
+    requiresFreezeReview: entry.requiresFreezeReview === true,
+    recoveryNote: typeof entry.recoveryNote === 'string' && entry.recoveryNote.length <= 500
+      ? entry.recoveryNote
+      : null,
+  };
+}
+
+function safeDate(value) {
+  return value instanceof Date && Number.isFinite(value.getTime()) ? value : null;
+}
+
+function safeDateKey(value) {
+  return validDateOnly(value) ? value : null;
 }
 
 function paymentResponse(payment) {
@@ -880,11 +963,6 @@ function validateRenewalInput(input) {
   };
 }
 
-function addCalendarDaysToDateOnly(value, days) {
-  const dateParts = parseDateOnly(value);
-  return addCalendarDays(dateParts, days);
-}
-
 function currentAddisDateOnly() {
   return toAddisDateKey();
 }
@@ -893,6 +971,284 @@ function calendarDaysBetween(laterDateOnly, earlierDateOnly) {
   const later = parseDateOnly(laterDateOnly).date.getTime();
   const earlier = parseDateOnly(earlierDateOnly).date.getTime();
   return (later - earlier) / MILLISECONDS_PER_CALENDAR_DAY;
+}
+
+function isValidActorSnapshot(actor) {
+  return actor
+    && typeof actor === 'object'
+    && !Array.isArray(actor)
+    && Object.keys(actor).sort().join(',') === 'id,name,role'
+    && typeof actor.id === 'string'
+    && actor.id.trim().length > 0
+    && actor.id.trim().length <= 128
+    && typeof actor.name === 'string'
+    && actor.name.trim().length > 0
+    && actor.name.trim().length <= 120
+    && ['owner', 'receptionist'].includes(actor.role);
+}
+
+function isValidActiveFreeze(freezeState) {
+  return freezeState
+    && typeof freezeState === 'object'
+    && !Array.isArray(freezeState)
+    && Object.keys(freezeState).sort().join(',') === (
+      'frozenAt,frozenBy,frozenDateKey,originalExpiryDate,reason'
+    )
+    && freezeState.frozenAt instanceof Date
+    && Number.isFinite(freezeState.frozenAt.getTime())
+    && validDateOnly(freezeState.frozenDateKey)
+    && typeof freezeState.reason === 'string'
+    && freezeState.reason.trim().length > 0
+    && freezeState.reason.trim().length <= 500
+    && isValidActorSnapshot(freezeState.frozenBy)
+    && validDateOnly(freezeState.originalExpiryDate);
+}
+
+function hasActiveFreezeFlag(member) {
+  return member.freezeState !== null && member.freezeState !== undefined
+    || member.isFrozen === true
+    || member.freezeState?.isFrozen === true;
+}
+
+function freezeStateForAudit(member) {
+  const state = member.freezeState;
+  let source = 'missing';
+  if (state === null) source = 'null';
+  else if (state !== undefined) source = state && typeof state === 'object' && !Array.isArray(state)
+    ? 'object'
+    : 'invalid';
+
+  const fields = source === 'object' ? {
+    frozenAt: captureDate(state.frozenAt),
+    frozenDateKey: captureDateOnly(state.frozenDateKey),
+    originalExpiryDate: captureDateOnly(state.originalExpiryDate),
+    reason: captureString(state.reason),
+    frozenBy: captureActor(state.frozenBy),
+    unknownFieldsPresent: Object.keys(state).some((key) => ![
+      'frozenAt',
+      'frozenDateKey',
+      'originalExpiryDate',
+      'reason',
+      'frozenBy',
+    ].includes(key)),
+  } : null;
+  const captures = fields && [
+    fields.frozenAt,
+    fields.frozenDateKey,
+    fields.originalExpiryDate,
+    fields.reason,
+    fields.frozenBy,
+  ];
+  const status = source === 'object'
+    ? captures.every((capture) => capture.status === 'value') && !fields.unknownFieldsPresent
+      ? 'valid'
+      : 'malformed'
+    : ['null', 'missing'].includes(source)
+      ? 'absent'
+      : 'malformed';
+  const history = member.freezeHistory;
+  const historySource = Array.isArray(history)
+    ? 'array'
+    : history === undefined
+      ? 'missing'
+      : history === null
+        ? 'null'
+        : 'invalid';
+  return {
+    state: { status, source, fields },
+    legacyIsFrozen: captureBoolean(member.isFrozen),
+    historySource,
+    historyCount: Array.isArray(history)
+      ? { status: 'value', value: history.length }
+      : { status: historySource },
+    latestHistoryEntryId: Array.isArray(history) && typeof history[0]?.id === 'string'
+      ? { status: 'value', value: history[0].id }
+      : { status: Array.isArray(history) ? 'null' : historySource },
+    reviewRequired: captureBoolean(member.needsFreezeHistoryReview),
+    reviewReason: captureString(member.freezeHistoryReviewReason),
+  };
+}
+
+function captureString(value) {
+  if (typeof value === 'string') return { status: 'value', value };
+  if (value === null) return { status: 'null' };
+  if (value === undefined) return { status: 'missing' };
+  return { status: 'invalid' };
+}
+
+function captureBoolean(value) {
+  if (typeof value === 'boolean') return { status: 'value', value };
+  if (value === null) return { status: 'null' };
+  if (value === undefined) return { status: 'missing' };
+  return { status: 'invalid' };
+}
+
+function captureDate(value) {
+  if (value instanceof Date && Number.isFinite(value.getTime())) {
+    return { status: 'value', value };
+  }
+  if (value === null) return { status: 'null' };
+  if (value === undefined) return { status: 'missing' };
+  return { status: 'invalid' };
+}
+
+function captureDateOnly(value) {
+  if (validDateOnly(value)) return { status: 'value', value };
+  if (value === null) return { status: 'null' };
+  if (value === undefined) return { status: 'missing' };
+  return { status: 'invalid' };
+}
+
+function captureActor(value) {
+  if (isValidActorSnapshot(value)) return { status: 'value', value };
+  if (value === null) return { status: 'null' };
+  if (value === undefined) return { status: 'missing' };
+  return { status: 'invalid' };
+}
+
+function freezeTransitionSnapshot(member) {
+  const snapshot = freezeStateForAudit(member);
+  return {
+    state: snapshot.state,
+    legacyIsFrozen: snapshot.legacyIsFrozen,
+    historySource: snapshot.historySource,
+    historyCount: snapshot.historyCount,
+    latestHistoryEntryId: snapshot.latestHistoryEntryId,
+    reviewRequired: snapshot.reviewRequired,
+    reviewReason: snapshot.reviewReason,
+  };
+}
+
+function normalizeFreezeDate(value, label) {
+  if (!isValidDateOnly(value)) {
+    throw invalidInput(`${label} must be a valid YYYY-MM-DD date.`);
+  }
+  return value;
+}
+
+function freezeActorSnapshot(actor) {
+  return {
+    id: String(actor._id),
+    name: actor.name,
+    role: actor.role,
+  };
+}
+
+function legacyFreezeDateKey(state) {
+  if (validDateOnly(state?.frozenDateKey)) return state.frozenDateKey;
+  const timestamp = state?.frozenAt;
+  if (timestamp instanceof Date && Number.isFinite(timestamp.getTime())) {
+    return toAddisDateKey(timestamp);
+  }
+  if (typeof timestamp === 'string') {
+    if (validDateOnly(timestamp)) return timestamp;
+    const parsed = new Date(timestamp);
+    if (Number.isFinite(parsed.getTime())) return toAddisDateKey(parsed);
+  }
+  return null;
+}
+
+function legacyFreezeTimestamp(value) {
+  if (value instanceof Date && Number.isFinite(value.getTime())) return new Date(value);
+  if (typeof value === 'string') {
+    const parsed = new Date(value);
+    if (Number.isFinite(parsed.getTime())) return parsed;
+  }
+  return null;
+}
+
+function freezeTransitionInput(input, operation) {
+  const allowedFields = new Set([
+    'actorSessionToken',
+    'memberId',
+    ...(operation === 'freeze' ? ['reason'] : []),
+    ...(operation === 'recover' ? ['note'] : []),
+    ...(operation === 'unfreeze' ? ['date'] : []),
+    ...(operation === 'freeze' ? ['date'] : []),
+  ]);
+  const values = validateReadInput(input, allowedFields, `Member ${operation} input`);
+  const identifier = normalizeMemberIdentifier(values.memberId);
+  const date = Object.hasOwn(values, 'date')
+    ? normalizeFreezeDate(values.date, operation === 'freeze' ? 'Freeze date' : 'Unfreeze date')
+    : undefined;
+  const result = {
+    actorSessionToken: values.actorSessionToken,
+    identifier,
+    date,
+  };
+  if (operation === 'freeze') {
+    result.reason = normalizeText(values.reason, 'Freeze reason', 500);
+  } else if (operation === 'recover') {
+    result.note = normalizeText(values.note, 'Freeze recovery note', 500);
+  }
+  return result;
+}
+
+function freezeTransitionDetails({
+  dateKey,
+  historyEntryId = null,
+  daysExtended,
+  previousExpiryDate,
+  newExpiryDate,
+}) {
+  return {
+    dateKey,
+    historyEntryId,
+    daysExtended,
+    previousExpiryDate,
+    newExpiryDate,
+  };
+}
+
+function assertMemberNotArchived(member) {
+  if (member.isArchived === true) {
+    throw new AppError('Archived Members cannot have freeze state changed.', 409, 'MEMBER_ARCHIVED');
+  }
+  if (member.isArchived !== false) {
+    throw new AppError('Member archive state is invalid.', 500, 'MEMBER_DATA_INVALID');
+  }
+}
+
+function createFreezeAuditBase({ member, actor, action, versionAfter, before, after, reason, details }) {
+  return {
+    member: member._id,
+    memberIdSnapshot: member.memberId,
+    actorStaffId: actor._id,
+    actorSnapshot: freezeActorSnapshot(actor),
+    action,
+    memberVersionBefore: member.__v,
+    memberVersionAfter: versionAfter,
+    before: {
+      membership: memberMembershipSnapshot(member),
+      freeze: before,
+    },
+    after: {
+      membership: {
+        ...memberMembershipSnapshot(member),
+        expiryDate: details.newExpiryDate,
+      },
+      freeze: after,
+    },
+    freezeTransition: details,
+    reason,
+  };
+}
+
+async function updateMemberFreezeState(member, transaction, update, { strict = true } = {}) {
+  assertMemberVersion(member);
+  const result = await Member.updateOne(
+    { _id: member._id, __v: member.__v, isArchived: false },
+    { ...update, $inc: { ...(update.$inc || {}), __v: 1 } },
+    { session: transaction, runValidators: true, strict },
+  );
+  if (result.matchedCount !== 1) {
+    throw new AppError(
+      'The resource changed during the operation. Retry the request.',
+      409,
+      'CONCURRENT_MODIFICATION',
+    );
+  }
+  return member.__v + 1;
 }
 
 function memberMembershipSnapshot(member) {
@@ -1459,6 +1815,381 @@ export async function updateMemberContact(input) {
     }
     throw error;
   }
+}
+
+export async function freezeMember(input) {
+  const values = freezeTransitionInput(input, 'freeze');
+  await initializeMemberModels();
+
+  return withAuthenticationTransaction(async (transaction) => {
+    const actor = await requireAuthorizedActor(values.actorSessionToken, transaction);
+    const member = await Member.findOne(values.identifier)
+      .read('primary')
+      .session(transaction)
+      .lean();
+    if (!member) {
+      throw new AppError('Member was not found.', 404, 'MEMBER_NOT_FOUND');
+    }
+    assertMemberNotArchived(member);
+
+    if (hasActiveFreezeFlag(member)) {
+      if (!isValidActiveFreeze(member.freezeState)) {
+        throw new AppError(
+          'Malformed freeze state requires Owner recovery.',
+          409,
+          'MEMBER_FREEZE_MALFORMED',
+        );
+      }
+      throw new AppError('Membership is already frozen.', 409, 'MEMBER_ALREADY_FROZEN');
+    }
+
+    const operationAt = new Date();
+    const dateKey = values.date ?? toAddisDateKey(operationAt);
+    if (!validDateOnly(member.expiryDate)) {
+      throw new AppError('Member expiry date is invalid.', 500, 'MEMBER_DATA_INVALID');
+    }
+    if (toAddisDateKey(operationAt) > addCalendarDaysToDateOnly(member.expiryDate, 3)) {
+      throw new AppError(
+        'Expired Members cannot be frozen. Renew the membership first.',
+        409,
+        'MEMBER_EXPIRED',
+      );
+    }
+
+    const staffSnapshot = freezeActorSnapshot(actor);
+    const freezeState = {
+      frozenAt: operationAt,
+      frozenDateKey: dateKey,
+      reason: values.reason,
+      frozenBy: staffSnapshot,
+      originalExpiryDate: member.expiryDate,
+    };
+    const before = freezeTransitionSnapshot(member);
+    const afterMember = { ...member, freezeState };
+    const after = freezeTransitionSnapshot(afterMember);
+    const versionAfter = await updateMemberFreezeState(
+      member,
+      transaction,
+      { $set: { freezeState } },
+    );
+    const details = freezeTransitionDetails({
+      dateKey,
+      daysExtended: 0,
+      previousExpiryDate: member.expiryDate,
+      newExpiryDate: member.expiryDate,
+    });
+
+    await MemberAuditEvent.create([createFreezeAuditBase({
+      member,
+      actor,
+      action: 'member.frozen',
+      versionAfter,
+      before,
+      after,
+      reason: values.reason,
+      details,
+    })], { session: transaction });
+
+    return memberResponse({
+      ...afterMember,
+      __v: versionAfter,
+    });
+  });
+}
+
+export async function unfreezeMember(input) {
+  const values = freezeTransitionInput(input, 'unfreeze');
+  await initializeMemberModels();
+
+  return withAuthenticationTransaction(async (transaction) => {
+    const actor = await requireAuthorizedActor(values.actorSessionToken, transaction);
+    const member = await Member.findOne(values.identifier)
+      .read('primary')
+      .session(transaction)
+      .lean();
+    if (!member) {
+      throw new AppError('Member was not found.', 404, 'MEMBER_NOT_FOUND');
+    }
+    assertMemberNotArchived(member);
+
+    if (!hasActiveFreezeFlag(member)) {
+      throw new AppError('Membership is not currently frozen.', 409, 'MEMBER_NOT_FROZEN');
+    }
+    if (!isValidActiveFreeze(member.freezeState)) {
+      throw new AppError(
+        'Malformed freeze state requires Owner recovery.',
+        409,
+        'MEMBER_FREEZE_MALFORMED',
+      );
+    }
+    if (member.freezeHistory !== undefined && !Array.isArray(member.freezeHistory)) {
+      throw new AppError(
+        'Malformed freeze history requires review.',
+        409,
+        'MEMBER_FREEZE_HISTORY_MALFORMED',
+      );
+    }
+
+    const operationAt = new Date();
+    const dateKey = values.date ?? toAddisDateKey(operationAt);
+    const frozenDateKey = member.freezeState.frozenDateKey;
+    if (dateKey < frozenDateKey) {
+      throw invalidInput('Unfreeze date cannot be earlier than the freeze date.');
+    }
+    const daysExtended = calendarDaysBetween(dateKey, frozenDateKey);
+    if (!Number.isSafeInteger(daysExtended) || daysExtended < 0) {
+      throw new AppError('Freeze duration is invalid.', 500, 'MEMBER_DATA_INVALID');
+    }
+    const previousExpiryDate = member.freezeState.originalExpiryDate;
+    if (!validDateOnly(previousExpiryDate)) {
+      throw new AppError('Member freeze expiry is invalid.', 500, 'MEMBER_DATA_INVALID');
+    }
+    const newExpiryDate = addCalendarDaysToDateOnly(previousExpiryDate, daysExtended);
+    if (!validDateOnly(newExpiryDate)) {
+      throw invalidInput('Unfreeze date exceeds the supported date range.');
+    }
+
+    const staffSnapshot = freezeActorSnapshot(actor);
+    const historyEntry = {
+      id: `frz-${randomUUID()}`,
+      frozenAt: member.freezeState.frozenAt,
+      frozenDateKey,
+      frozenBy: member.freezeState.frozenBy,
+      reason: member.freezeState.reason,
+      unfrozenAt: operationAt,
+      unfrozenDateKey: dateKey,
+      unfrozenBy: staffSnapshot,
+      daysExtended,
+      previousExpiryDate,
+      newExpiryDate,
+    };
+    const before = freezeTransitionSnapshot(member);
+    const afterMember = {
+      ...member,
+      expiryDate: newExpiryDate,
+      freezeState: null,
+      isFrozen: undefined,
+      freezeHistory: [historyEntry, ...(member.freezeHistory || [])],
+    };
+    const after = freezeTransitionSnapshot(afterMember);
+    const update = {
+      $set: {
+        expiryDate: newExpiryDate,
+        freezeState: null,
+      },
+      $push: {
+        freezeHistory: {
+          $each: [historyEntry],
+          $position: 0,
+        },
+      },
+    };
+    const hasLegacyRootFlag = member.isFrozen === true;
+    if (hasLegacyRootFlag) update.$unset = { isFrozen: 1 };
+    const versionAfter = await updateMemberFreezeState(
+      member,
+      transaction,
+      update,
+      { strict: !hasLegacyRootFlag },
+    );
+
+    const details = freezeTransitionDetails({
+      dateKey,
+      historyEntryId: historyEntry.id,
+      daysExtended,
+      previousExpiryDate,
+      newExpiryDate,
+    });
+    await MemberAuditEvent.create([createFreezeAuditBase({
+      member,
+      actor,
+      action: 'member.unfrozen',
+      versionAfter,
+      before,
+      after,
+      reason: member.freezeState.reason,
+      details,
+    })], { session: transaction });
+
+    return memberResponse({
+      ...afterMember,
+      __v: versionAfter,
+    });
+  });
+}
+
+export async function recoverMalformedFreeze(input) {
+  const values = freezeTransitionInput(input, 'recover');
+  await initializeMemberModels();
+
+  return withAuthenticationTransaction(async (transaction) => {
+    const actor = await requireAuthorizedActor(values.actorSessionToken, transaction);
+    if (actor.role !== 'owner') {
+      throw new AuthenticationServiceError(
+        'NOT_AUTHORIZED',
+        'An active Owner account is required to recover malformed freeze state.',
+      );
+    }
+
+    const member = await Member.findOne(values.identifier)
+      .read('primary')
+      .session(transaction)
+      .lean();
+    if (!member) {
+      throw new AppError('Member was not found.', 404, 'MEMBER_NOT_FOUND');
+    }
+    assertMemberNotArchived(member);
+
+    if (!hasActiveFreezeFlag(member)) {
+      throw new AppError(
+        'Member does not have malformed freeze state to recover.',
+        409,
+        'MEMBER_FREEZE_RECOVERY_NOT_REQUIRED',
+      );
+    }
+    if (isValidActiveFreeze(member.freezeState)) {
+      throw new AppError(
+        'Freeze record is valid; use standard unfreeze instead.',
+        409,
+        'MEMBER_FREEZE_RECOVERY_NOT_REQUIRED',
+      );
+    }
+    if (!validDateOnly(member.expiryDate)) {
+      throw new AppError('Member expiry date is invalid.', 500, 'MEMBER_DATA_INVALID');
+    }
+
+    const rawLegacyFields = await Member.collection.findOne(
+      { _id: member._id },
+      {
+        session: transaction,
+        projection: { freezeState: 1, freezeHistory: 1, isFrozen: 1 },
+        promoteValues: false,
+        promoteLongs: false,
+        bsonRegExp: true,
+      },
+    );
+    if (!rawLegacyFields) {
+      throw new AppError(
+        'The resource changed during the operation. Retry the request.',
+        409,
+        'CONCURRENT_MODIFICATION',
+      );
+    }
+
+    const legacyFreeze = Object.hasOwn(rawLegacyFields, 'freezeState')
+      ? rawLegacyFields.freezeState
+      : null;
+    const legacyFreezeObject = legacyFreeze && typeof legacyFreeze === 'object'
+      && !Array.isArray(legacyFreeze)
+      ? legacyFreeze
+      : null;
+    const frozenDateKey = legacyFreezeDateKey(legacyFreezeObject);
+    const frozenAt = legacyFreezeTimestamp(legacyFreezeObject?.frozenAt);
+    const frozenBy = isValidActorSnapshot(legacyFreezeObject?.frozenBy)
+      ? legacyFreezeObject.frozenBy
+      : null;
+    const reason = typeof legacyFreezeObject?.reason === 'string'
+      && legacyFreezeObject.reason.trim().length > 0
+      && legacyFreezeObject.reason.trim().length <= 500
+      ? legacyFreezeObject.reason.trim()
+      : 'Legacy malformed freeze (original details unavailable)';
+    const operationAt = new Date();
+    const dateKey = toAddisDateKey(operationAt);
+    const historyEntry = {
+      id: `frz-rec-${randomUUID()}`,
+      frozenAt,
+      frozenDateKey,
+      frozenBy,
+      reason,
+      unfrozenAt: operationAt,
+      unfrozenDateKey: dateKey,
+      unfrozenBy: freezeActorSnapshot(actor),
+      daysExtended: 0,
+      previousExpiryDate: member.expiryDate,
+      newExpiryDate: member.expiryDate,
+      recoveredFromMalformedState: true,
+      requiresFreezeReview: true,
+      preservedLegacyFreezeState: legacyFreeze,
+      ...(Object.hasOwn(rawLegacyFields, 'freezeHistory')
+        && !Array.isArray(rawLegacyFields.freezeHistory)
+        ? {
+            preservedLegacyFreezeHistory: rawLegacyFields.freezeHistory,
+            preservedLegacyFreezeHistoryPresent: true,
+          }
+        : {}),
+      ...(Object.hasOwn(rawLegacyFields, 'isFrozen')
+        ? {
+            preservedLegacyIsFrozen: rawLegacyFields.isFrozen,
+            preservedLegacyIsFrozenPresent: true,
+          }
+        : {}),
+      recoveryNote: values.note,
+    };
+    const before = freezeTransitionSnapshot(member);
+    const existingHistory = Array.isArray(member.freezeHistory)
+      ? member.freezeHistory
+      : [];
+    const afterMember = {
+      ...member,
+      freezeState: null,
+      isFrozen: undefined,
+      freezeHistory: [historyEntry, ...existingHistory],
+      needsFreezeHistoryReview: true,
+      freezeHistoryReviewReason:
+        'Recovered from malformed freeze record without expiry extension; original freeze details require review.',
+    };
+    const after = freezeTransitionSnapshot(afterMember);
+    const update = {
+      $set: {
+        freezeState: null,
+        needsFreezeHistoryReview: true,
+        freezeHistoryReviewReason:
+          'Recovered from malformed freeze record without expiry extension; original freeze details require review.',
+      },
+    };
+    if (
+      !Object.hasOwn(rawLegacyFields, 'freezeHistory')
+      || Array.isArray(rawLegacyFields.freezeHistory)
+    ) {
+      update.$push = {
+        freezeHistory: {
+          $each: [historyEntry],
+          $position: 0,
+        },
+      };
+    } else {
+      update.$set.freezeHistory = [historyEntry];
+    }
+    if (Object.hasOwn(rawLegacyFields, 'isFrozen')) update.$unset = { isFrozen: 1 };
+    const versionAfter = await updateMemberFreezeState(
+      member,
+      transaction,
+      update,
+      { strict: false },
+    );
+    const details = freezeTransitionDetails({
+      dateKey,
+      historyEntryId: historyEntry.id,
+      daysExtended: 0,
+      previousExpiryDate: member.expiryDate,
+      newExpiryDate: member.expiryDate,
+    });
+    await MemberAuditEvent.create([createFreezeAuditBase({
+      member,
+      actor,
+      action: 'member.freeze_recovered',
+      versionAfter,
+      before,
+      after,
+      reason: values.note,
+      details,
+    })], { session: transaction });
+
+    return memberResponse({
+      ...afterMember,
+      __v: versionAfter,
+    });
+  });
 }
 
 export async function listMembers(input) {

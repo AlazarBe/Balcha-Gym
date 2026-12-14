@@ -3,9 +3,11 @@ import test from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import mongoose from 'mongoose';
+import { BSONRegExp, Decimal128, Double, Int32, Long } from 'bson';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import { createErrorHandler } from '../../src/middleware/errorHandler.js';
 import {
+  Attendance,
   Counter,
   Locker,
   LockerAssignmentEvent,
@@ -20,19 +22,25 @@ import {
   getMember,
   getMemberPayments,
   listMembers,
+  freezeMember,
+  recoverMalformedFreeze,
   registerMember,
   renewMember,
   restoreMember,
+  unfreezeMember,
   updateMemberContact,
 } from '../../src/services/memberService.js';
+import { scanMember } from '../../src/services/attendanceService.js';
 import { AppError } from '../../src/errors/AppError.js';
 import { canonicalizeJson } from '../../src/utils/canonicalJson.js';
+import { toAddisDateKey } from '../../src/utils/addisDate.js';
 import { createLogger } from '../../src/utils/logger.js';
 import { createOpaqueToken } from '../../src/utils/opaqueToken.js';
 
 let replicaSet;
 let nextStaffNumber = 1;
 const models = [
+  Attendance,
   Counter,
   Locker,
   LockerAssignmentEvent,
@@ -1054,6 +1062,675 @@ test('rejects a legacy root isFrozen flag even when nullable freezeState is null
   assert.equal(await MemberIdempotency.countDocuments({ operation: 'member.renew' }), 0);
 });
 
+test('freezes and unfreezes transactionally with authenticated attribution and exact same-day history', async () => {
+  const receptionist = await createStaffSession({ role: 'receptionist' });
+  const owner = await createStaffSession();
+  const today = currentAddisDateOnly();
+  const member = await createMemberFixture(1, { expiryDate: shiftDateOnly(today, 20) });
+
+  const frozen = await freezeMember({
+    actorSessionToken: receptionist.sessionToken,
+    memberId: member.memberId,
+    reason: 'Travel',
+    date: today,
+  });
+  assert.equal(frozen.isFrozen, true);
+  assert.equal(frozen.freezeState.reason, 'Travel');
+  assert.equal(frozen.freezeState.frozenDateKey, today);
+  assert.equal(frozen.freezeState.frozenBy.id, receptionist.staff._id.toString());
+  assert.equal(frozen.expiryDate, member.expiryDate);
+  assert.equal(frozen.freezeHistory.length, 0);
+  assert.equal(await Payment.countDocuments({ member: member._id }), 0);
+  assert.equal(await Attendance.countDocuments({ member: member._id }), 0);
+  await assert.rejects(
+    freezeMember({
+      actorSessionToken: receptionist.sessionToken,
+      memberId: member.memberId,
+      reason: 'Caller actor is unsupported',
+      actor: { id: 'spoofed', role: 'owner' },
+    }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+
+  const freezeAudit = await MemberAuditEvent.findOne({
+    member: member._id,
+    action: 'member.frozen',
+  }).lean();
+  assert.equal(freezeAudit.actorStaffId.toString(), receptionist.staff._id.toString());
+  assert.equal(freezeAudit.before.membership.expiryDate, member.expiryDate);
+  assert.equal(freezeAudit.after.membership.expiryDate, member.expiryDate);
+  assert.equal(freezeAudit.freezeTransition.daysExtended, 0);
+  assert.ok(freezeAudit.occurredAt instanceof Date);
+
+  await assert.rejects(
+    freezeMember({
+      actorSessionToken: owner.sessionToken,
+      memberId: member.memberId,
+      reason: 'Duplicate',
+    }),
+    (error) => error instanceof AppError
+      && error.code === 'MEMBER_ALREADY_FROZEN'
+      && error.statusCode === 409,
+  );
+
+  const unfrozen = await unfreezeMember({
+    actorSessionToken: owner.sessionToken,
+    memberId: member.memberId,
+    date: today,
+  });
+  assert.equal(unfrozen.isFrozen, false);
+  assert.equal(unfrozen.expiryDate, member.expiryDate);
+  assert.equal(unfrozen.freezeState, null);
+  assert.equal(unfrozen.freezeHistory.length, 1);
+  assert.equal(unfrozen.freezeHistory[0].daysExtended, 0);
+  assert.equal(unfrozen.freezeHistory[0].previousExpiryDate, member.expiryDate);
+  assert.equal(unfrozen.freezeHistory[0].newExpiryDate, member.expiryDate);
+  assert.equal(unfrozen.freezeHistory[0].frozenBy.id, receptionist.staff._id.toString());
+  assert.equal(unfrozen.freezeHistory[0].unfrozenBy.id, owner.staff._id.toString());
+
+  const unfreezeAudit = await MemberAuditEvent.findOne({
+    member: member._id,
+    action: 'member.unfrozen',
+  }).lean();
+  assert.equal(unfreezeAudit.actorStaffId.toString(), owner.staff._id.toString());
+  assert.equal(
+    unfreezeAudit.freezeTransition.historyEntryId,
+    unfrozen.freezeHistory[0].id,
+  );
+  assert.equal(unfreezeAudit.freezeTransition.daysExtended, 0);
+});
+
+test('enforces expiry grace boundary, archived state, and strict freeze input validation', async () => {
+  const owner = await createStaffSession();
+  const today = currentAddisDateOnly();
+  const lastGraceDay = await createMemberFixture(1, {
+    expiryDate: shiftDateOnly(today, -3),
+  });
+  const accepted = await freezeMember({
+    actorSessionToken: owner.sessionToken,
+    memberId: lastGraceDay.memberId,
+    reason: 'Grace boundary',
+  });
+  assert.equal(accepted.isFrozen, true);
+  assert.equal(accepted.freezeState.frozenDateKey, toAddisDateKey(accepted.freezeState.frozenAt));
+
+  const expired = await createMemberFixture(2, {
+    expiryDate: shiftDateOnly(today, -4),
+  });
+  await assert.rejects(
+    freezeMember({
+      actorSessionToken: owner.sessionToken,
+      memberId: expired.memberId,
+      reason: 'Too late',
+    }),
+    (error) => error.code === 'MEMBER_EXPIRED' && error.statusCode === 409,
+  );
+
+  const archived = await createMemberFixture(3, { isArchived: true });
+  await assert.rejects(
+    freezeMember({
+      actorSessionToken: owner.sessionToken,
+      memberId: archived.memberId,
+      reason: 'Archived',
+    }),
+    (error) => error.code === 'MEMBER_ARCHIVED',
+  );
+  await assert.rejects(
+    freezeMember({
+      actorSessionToken: owner.sessionToken,
+      memberId: expired.memberId,
+      reason: '  ',
+    }),
+    (error) => error.code === 'INVALID_INPUT' && error.statusCode === 400,
+  );
+  await assert.rejects(
+    freezeMember({
+      actorSessionToken: owner.sessionToken,
+      memberId: expired.memberId,
+      reason: 'Valid',
+      date: '2026-02-30',
+    }),
+    (error) => error.code === 'INVALID_INPUT' && error.statusCode === 400,
+  );
+
+  const legacyFrozen = await createMemberFixture(4, { expiryDate: '2030-01-01' });
+  await Member.collection.updateOne(
+    { _id: legacyFrozen._id },
+    { $set: { isFrozen: true } },
+  );
+  await assert.rejects(
+    freezeMember({
+      actorSessionToken: owner.sessionToken,
+      memberId: legacyFrozen.memberId,
+      reason: 'Legacy flag',
+    }),
+    (error) => error.code === 'MEMBER_FREEZE_MALFORMED',
+  );
+});
+
+test('uses calendar dates across leap day and month/year rollover and preserves multiple periods', async () => {
+  const owner = await createStaffSession();
+  const member = await createMemberFixture(1, { expiryDate: '2030-02-28' });
+
+  await freezeMember({
+    actorSessionToken: owner.sessionToken,
+    memberId: member.memberId,
+    reason: 'Leap period',
+    date: '2024-02-28',
+  });
+  const leapUnfreeze = await unfreezeMember({
+    actorSessionToken: owner.sessionToken,
+    memberId: member.memberId,
+    date: '2024-03-01',
+  });
+  assert.equal(leapUnfreeze.freezeHistory[0].daysExtended, 2);
+  assert.equal(leapUnfreeze.expiryDate, '2030-03-02');
+
+  await freezeMember({
+    actorSessionToken: owner.sessionToken,
+    memberId: member.memberId,
+    reason: 'Year boundary',
+    date: '2025-12-30',
+  });
+  const yearUnfreeze = await unfreezeMember({
+    actorSessionToken: owner.sessionToken,
+    memberId: member.memberId,
+    date: '2026-01-02',
+  });
+  assert.equal(yearUnfreeze.freezeHistory.length, 2);
+  assert.equal(yearUnfreeze.freezeHistory[0].daysExtended, 3);
+  assert.equal(yearUnfreeze.freezeHistory[0].previousExpiryDate, '2030-03-02');
+  assert.equal(yearUnfreeze.freezeHistory[0].newExpiryDate, '2030-03-05');
+  assert.equal(yearUnfreeze.freezeHistory[1].newExpiryDate, '2030-03-02');
+});
+
+test('rejects invalid unfreeze dates without changing state and permits legacy root flag with valid freeze', async () => {
+  const owner = await createStaffSession();
+  const member = await createMemberFixture(1, { expiryDate: '2030-01-01' });
+  const frozen = await freezeMember({
+    actorSessionToken: owner.sessionToken,
+    memberId: member.memberId,
+    reason: 'Date boundary',
+    date: '2026-12-10',
+  });
+  await assert.rejects(
+    unfreezeMember({
+      actorSessionToken: owner.sessionToken,
+      memberId: member.memberId,
+      date: '2026-12-09',
+    }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+  assert.equal((await Member.findById(member._id).lean()).freezeState.frozenDateKey, '2026-12-10');
+  assert.equal(frozen.freezeHistory.length, 0);
+
+  await Member.collection.updateOne({ _id: member._id }, { $set: { isFrozen: true } });
+  const unfrozen = await unfreezeMember({
+    actorSessionToken: owner.sessionToken,
+    memberId: member.memberId,
+    date: '2026-12-11',
+  });
+  const stored = await Member.collection.findOne({ _id: member._id });
+  assert.equal(unfrozen.freezeHistory[0].daysExtended, 1);
+  assert.equal(Object.hasOwn(stored, 'isFrozen'), false);
+});
+
+test('recovers malformed legacy freeze only for Owner and preserves source state without extending expiry', async () => {
+  const owner = await createStaffSession();
+  const receptionist = await createStaffSession({ role: 'receptionist' });
+  const expired = await createStaffSession({ expired: true });
+  const revoked = await createStaffSession({ revoked: true });
+  const deactivated = await createStaffSession({ status: 'deactivated' });
+  const member = await createMemberFixture(1, { expiryDate: '2030-01-01' });
+  const legacyState = {
+    isFrozen: true,
+    frozenDateKey: 'not-a-date',
+    reason: 'Legacy hold',
+    legacyNote: 'must be retained',
+  };
+  await Member.collection.updateOne(
+    { _id: member._id },
+    {
+      $set: {
+        isFrozen: true,
+        freezeState: legacyState,
+        freezeHistory: { malformed: ['legacy', 7, null] },
+      },
+    },
+  );
+
+  await assert.rejects(
+    unfreezeMember({
+      actorSessionToken: owner.sessionToken,
+      memberId: member.memberId,
+      date: currentAddisDateOnly(),
+    }),
+    (error) => error.code === 'MEMBER_FREEZE_MALFORMED',
+  );
+  await assert.rejects(
+    recoverMalformedFreeze({
+      actorSessionToken: receptionist.sessionToken,
+      memberId: member.memberId,
+      note: 'Not Owner',
+    }),
+    (error) => error.code === 'NOT_AUTHORIZED',
+  );
+  for (const sessionToken of [
+    'not-a-session-token',
+    expired.sessionToken,
+    revoked.sessionToken,
+    deactivated.sessionToken,
+  ]) {
+    await assert.rejects(
+      recoverMalformedFreeze({
+        actorSessionToken: sessionToken,
+        memberId: member.memberId,
+        note: 'Invalid session',
+      }),
+      (error) => error.code === 'SESSION_INVALID',
+    );
+  }
+
+  const recovered = await recoverMalformedFreeze({
+    actorSessionToken: owner.sessionToken,
+    memberId: member.memberId,
+    note: 'Verified legacy record.',
+  });
+  assert.equal(recovered.isFrozen, false);
+  assert.equal(recovered.expiryDate, member.expiryDate);
+  assert.equal(recovered.needsFreezeHistoryReview, true);
+  assert.equal(recovered.freezeHistory[0].frozenAt, null);
+  assert.equal(recovered.freezeHistory[0].frozenDateKey, null);
+  assert.equal(recovered.freezeHistory[0].daysExtended, 0);
+  assert.deepEqual(recovered.freezeHistory[0].preservedLegacyFreezeState, undefined);
+  assert.equal(recovered.freezeHistory[0].preservedLegacyFreezeHistory, undefined);
+  assert.equal(recovered.freezeHistory[0].preservedLegacyIsFrozen, undefined);
+  assert.equal(Object.hasOwn(recovered.freezeHistory[0], 'preservedLegacyFreezeHistory'), false);
+  assert.equal(Object.hasOwn(recovered.freezeHistory[0], 'preservedLegacyIsFrozen'), false);
+  const stored = await Member.collection.findOne({ _id: member._id });
+  assert.deepEqual(stored.freezeHistory[0].preservedLegacyFreezeState, legacyState);
+  assert.deepEqual(stored.freezeHistory[0].preservedLegacyFreezeHistory, {
+    malformed: ['legacy', 7, null],
+  });
+  assert.equal(stored.freezeHistory[0].preservedLegacyFreezeHistoryPresent, true);
+  assert.equal(stored.freezeHistory[0].preservedLegacyIsFrozen, true);
+  assert.equal(stored.freezeHistory[0].preservedLegacyIsFrozenPresent, true);
+  assert.equal(stored.isFrozen, undefined);
+  assert.equal(stored.freezeHistoryReviewReason,
+    'Recovered from malformed freeze record without expiry extension; original freeze details require review.');
+  const audit = await MemberAuditEvent.findOne({
+    member: member._id,
+    action: 'member.freeze_recovered',
+  }).lean();
+  assert.equal(audit.reason, 'Verified legacy record.');
+  assert.equal(audit.freezeTransition.daysExtended, 0);
+  assert.equal(audit.freezeTransition.previousExpiryDate, audit.freezeTransition.newExpiryDate);
+  assert.deepEqual(audit.before.freeze.legacyIsFrozen, { status: 'value', value: true });
+
+  const stringHistoryMember = await createMemberFixture(2, { expiryDate: '2030-01-01' });
+  await Member.collection.updateOne(
+    { _id: stringHistoryMember._id },
+    {
+      $set: {
+        freezeState: { legacyPayload: { malformed: true } },
+        freezeHistory: 'legacy-history-corruption',
+      },
+    },
+  );
+  const stringHistoryRecovered = await recoverMalformedFreeze({
+    actorSessionToken: owner.sessionToken,
+    memberId: stringHistoryMember.memberId,
+    note: 'Preserve malformed history container.',
+  });
+  const stringHistoryStored = await Member.collection.findOne({ _id: stringHistoryMember._id });
+  assert.equal(stringHistoryStored.freezeHistory[0].preservedLegacyFreezeHistory,
+    'legacy-history-corruption');
+  assert.equal(stringHistoryStored.freezeHistory[0].preservedLegacyFreezeHistoryPresent, true);
+  assert.deepEqual(stringHistoryStored.freezeHistory[0].preservedLegacyFreezeState, {
+    legacyPayload: { malformed: true },
+  });
+  assert.equal(stringHistoryRecovered.expiryDate, stringHistoryMember.expiryDate);
+  assert.equal(stringHistoryRecovered.freezeHistory[0].frozenAt, null);
+  assert.equal(stringHistoryRecovered.freezeHistory[0].frozenDateKey, null);
+
+  const unusualRootMember = await createMemberFixture(3, { expiryDate: '2030-01-01' });
+  const unusualRootValue = { malformed: ['root', false] };
+  await Member.collection.updateOne(
+    { _id: unusualRootMember._id },
+    {
+      $set: {
+        isFrozen: unusualRootValue,
+        freezeState: { legacyPayload: true },
+      },
+    },
+  );
+  await recoverMalformedFreeze({
+    actorSessionToken: owner.sessionToken,
+    memberId: unusualRootMember.memberId,
+    note: 'Preserve malformed root flag.',
+  });
+  const unusualRootStored = await Member.collection.findOne({ _id: unusualRootMember._id });
+  assert.deepEqual(unusualRootStored.freezeHistory[0].preservedLegacyIsFrozen, unusualRootValue);
+  assert.equal(unusualRootStored.freezeHistory[0].preservedLegacyIsFrozenPresent, true);
+
+  const bsonCases = [
+    ['Int32', new Int32(1)],
+    ['Long', Long.fromString('9007199254740993')],
+    ['Double', new Double(1)],
+    ['Decimal128', Decimal128.fromString('1.00')],
+    ['BSONRegExp', new BSONRegExp('legacy\\.(?:state|history)', 'sx')],
+  ];
+  const assertBsonValueEqual = (actual, expected) => {
+    assert.equal(actual._bsontype, expected._bsontype);
+    assert.equal(actual.toString(), expected.toString());
+  };
+  for (const [index, [typeName, originalValue]] of bsonCases.entries()) {
+    const bsonMember = await createMemberFixture(10 + index, { expiryDate: '2030-01-01' });
+    await Member.collection.updateOne(
+      { _id: bsonMember._id },
+      {
+        $set: {
+          isFrozen: originalValue,
+          freezeState: { legacyValue: originalValue },
+          freezeHistory: originalValue,
+        },
+      },
+    );
+    const before = await Member.collection.findOne(
+      { _id: bsonMember._id },
+      { promoteValues: false, promoteLongs: false, bsonRegExp: true },
+    );
+    assert.equal(before.isFrozen._bsontype, typeName);
+    assert.equal(before.freezeHistory._bsontype, typeName);
+    if (typeName === 'BSONRegExp') {
+      assert.equal(before.isFrozen.pattern, originalValue.pattern);
+      assert.equal(before.isFrozen.options, originalValue.options);
+      assert.equal(before.freezeHistory.pattern, originalValue.pattern);
+      assert.equal(before.freezeHistory.options, originalValue.options);
+    }
+
+    await recoverMalformedFreeze({
+      actorSessionToken: owner.sessionToken,
+      memberId: bsonMember.memberId,
+      note: `Preserve ${typeName}.`,
+    });
+
+    const after = await Member.collection.findOne(
+      { _id: bsonMember._id },
+      { promoteValues: false, promoteLongs: false, bsonRegExp: true },
+    );
+    assert.equal(after.isFrozen, undefined);
+    assert.equal(after.freezeHistory[0].preservedLegacyIsFrozen._bsontype, typeName);
+    assert.equal(after.freezeHistory[0].preservedLegacyFreezeHistory._bsontype, typeName);
+    assert.equal(after.freezeHistory[0].preservedLegacyFreezeState.legacyValue._bsontype, typeName);
+    if (typeName === 'BSONRegExp') {
+      for (const value of [
+        after.freezeHistory[0].preservedLegacyIsFrozen,
+        after.freezeHistory[0].preservedLegacyFreezeHistory,
+        after.freezeHistory[0].preservedLegacyFreezeState.legacyValue,
+      ]) {
+        assert.equal(value.pattern, originalValue.pattern);
+        assert.equal(value.options, originalValue.options);
+      }
+    } else {
+      assertBsonValueEqual(after.freezeHistory[0].preservedLegacyIsFrozen, originalValue);
+      assertBsonValueEqual(after.freezeHistory[0].preservedLegacyFreezeHistory, originalValue);
+      assertBsonValueEqual(
+        after.freezeHistory[0].preservedLegacyFreezeState.legacyValue,
+        originalValue,
+      );
+    }
+  }
+
+  const nullMember = await createMemberFixture(20, { expiryDate: '2030-01-01' });
+  await Member.collection.updateOne(
+    { _id: nullMember._id },
+    { $set: { isFrozen: null, freezeState: { legacy: true }, freezeHistory: null } },
+  );
+  await recoverMalformedFreeze({
+    actorSessionToken: owner.sessionToken,
+    memberId: nullMember.memberId,
+    note: 'Preserve explicit null fields.',
+  });
+  const nullStored = await Member.collection.findOne(
+    { _id: nullMember._id },
+    { promoteValues: false, promoteLongs: false },
+  );
+  assert.equal(nullStored.freezeHistory[0].preservedLegacyIsFrozen, null);
+  assert.equal(nullStored.freezeHistory[0].preservedLegacyIsFrozenPresent, true);
+  assert.equal(nullStored.freezeHistory[0].preservedLegacyFreezeHistory, null);
+  assert.equal(nullStored.freezeHistory[0].preservedLegacyFreezeHistoryPresent, true);
+
+  const absentMember = await createMemberFixture(21, { expiryDate: '2030-01-01' });
+  await Member.collection.updateOne(
+    { _id: absentMember._id },
+    {
+      $set: { freezeState: { legacy: true } },
+      $unset: { isFrozen: 1, freezeHistory: 1 },
+    },
+  );
+  await recoverMalformedFreeze({
+    actorSessionToken: owner.sessionToken,
+    memberId: absentMember.memberId,
+    note: 'Preserve absent fields.',
+  });
+  const absentStored = await Member.collection.findOne(
+    { _id: absentMember._id },
+    { promoteValues: false, promoteLongs: false },
+  );
+  assert.equal(Object.hasOwn(absentStored, 'isFrozen'), false);
+  assert.equal(Object.hasOwn(absentStored.freezeHistory[0], 'preservedLegacyIsFrozen'), false);
+  assert.equal(Object.hasOwn(absentStored.freezeHistory[0], 'preservedLegacyIsFrozenPresent'), false);
+  assert.equal(Object.hasOwn(absentStored.freezeHistory[0], 'preservedLegacyFreezeHistory'), false);
+  assert.equal(Object.hasOwn(absentStored.freezeHistory[0], 'preservedLegacyFreezeHistoryPresent'), false);
+
+  const attendance = await scanMember({
+    actorSessionToken: owner.sessionToken,
+    memberIdentifier: member.memberId,
+    bypassOperatingHours: true,
+  });
+  assert.equal(attendance.blocked, false);
+  const refrozen = await freezeMember({
+    actorSessionToken: owner.sessionToken,
+    memberId: member.memberId,
+    reason: 'New valid freeze after recovery',
+  });
+  assert.equal(refrozen.isFrozen, true);
+  assert.equal(refrozen.freezeHistory.length, 1);
+  assert.equal(refrozen.freezeHistory[0].preservedLegacyFreezeState, undefined);
+
+  const rollbackMember = await createMemberFixture(4, { expiryDate: '2030-01-01' });
+  const rollbackLegacyHistory = { legacy: ['must', 'remain'] };
+  await Member.collection.updateOne(
+    { _id: rollbackMember._id },
+    {
+      $set: {
+        isFrozen: true,
+        freezeState: { legacyFreeze: true },
+        freezeHistory: rollbackLegacyHistory,
+      },
+    },
+  );
+  const originalCreate = MemberAuditEvent.create;
+  MemberAuditEvent.create = async () => {
+    throw new Error('injected recovery audit failure');
+  };
+  try {
+    await assert.rejects(
+      recoverMalformedFreeze({
+        actorSessionToken: owner.sessionToken,
+        memberId: rollbackMember.memberId,
+        note: 'Must roll back.',
+      }),
+      /injected recovery audit failure/,
+    );
+  } finally {
+    MemberAuditEvent.create = originalCreate;
+  }
+  const rollbackStored = await Member.collection.findOne({ _id: rollbackMember._id });
+  assert.deepEqual(rollbackStored.freezeHistory, rollbackLegacyHistory);
+  assert.equal(rollbackStored.isFrozen, true);
+  assert.deepEqual(rollbackStored.freezeState, { legacyFreeze: true });
+  assert.equal(rollbackStored.__v, rollbackMember.__v);
+  assert.equal(await MemberAuditEvent.countDocuments({
+    member: rollbackMember._id,
+    action: 'member.freeze_recovered',
+  }), 0);
+});
+
+test('freeze and unfreeze reject invalid and unsupported sessions and concurrent duplicate transitions', async () => {
+  const owner = await createStaffSession();
+  const expired = await createStaffSession({ expired: true });
+  const revoked = await createStaffSession({ revoked: true });
+  const deactivated = await createStaffSession({ status: 'deactivated' });
+  const unsupported = await createStaffWithUnsupportedRole();
+  const member = await createMemberFixture(1, { expiryDate: '2030-01-01' });
+  const values = {
+    memberId: member.memberId,
+    reason: 'Concurrent transition',
+  };
+
+  for (const session of [expired, revoked, deactivated]) {
+    await assert.rejects(
+      freezeMember({ actorSessionToken: session.sessionToken, ...values }),
+      (error) => error.code === 'SESSION_INVALID',
+    );
+  }
+  await assert.rejects(
+    freezeMember({ actorSessionToken: unsupported, ...values }),
+    (error) => error.code === 'NOT_AUTHORIZED',
+  );
+  await assert.rejects(
+    freezeMember({ actorSessionToken: 'not-a-session-token', ...values }),
+    (error) => error.code === 'SESSION_INVALID',
+  );
+
+  const concurrentFreeze = await Promise.allSettled([
+    freezeMember({ actorSessionToken: owner.sessionToken, ...values }),
+    freezeMember({ actorSessionToken: owner.sessionToken, ...values }),
+  ]);
+  assert.equal(concurrentFreeze.filter((result) => result.status === 'fulfilled').length, 1);
+  assert.equal(await MemberAuditEvent.countDocuments({ member: member._id, action: 'member.frozen' }), 1);
+  assert.equal((await Member.findById(member._id).lean()).__v, member.__v + 1);
+
+  for (const session of [expired, revoked, deactivated]) {
+    await assert.rejects(
+      unfreezeMember({
+        actorSessionToken: session.sessionToken,
+        memberId: member.memberId,
+      }),
+      (error) => error.code === 'SESSION_INVALID',
+    );
+  }
+  await assert.rejects(
+    unfreezeMember({
+      actorSessionToken: unsupported,
+      memberId: member.memberId,
+    }),
+    (error) => error.code === 'NOT_AUTHORIZED',
+  );
+  await assert.rejects(
+    unfreezeMember({
+      actorSessionToken: 'not-a-session-token',
+      memberId: member.memberId,
+    }),
+    (error) => error.code === 'SESSION_INVALID',
+  );
+
+  const concurrentUnfreeze = await Promise.allSettled([
+    unfreezeMember({ actorSessionToken: owner.sessionToken, memberId: member.memberId }),
+    unfreezeMember({ actorSessionToken: owner.sessionToken, memberId: member.memberId }),
+  ]);
+  assert.equal(concurrentUnfreeze.filter((result) => result.status === 'fulfilled').length, 1);
+  assert.equal(await MemberAuditEvent.countDocuments({ member: member._id, action: 'member.unfrozen' }), 1);
+  assert.equal((await Member.findById(member._id).lean()).freezeHistory.length, 1);
+});
+
+test('audit failure rolls back freeze and a freeze racing check-in serializes on the Member write', async () => {
+  const owner = await createStaffSession();
+  const today = currentAddisDateOnly();
+  const member = await createMemberFixture(1, { expiryDate: shiftDateOnly(today, 30) });
+  const originalCreate = MemberAuditEvent.create;
+  MemberAuditEvent.create = async () => {
+    throw new Error('injected audit failure');
+  };
+  try {
+    await assert.rejects(
+      freezeMember({
+        actorSessionToken: owner.sessionToken,
+        memberId: member.memberId,
+        reason: 'Rollback check',
+      }),
+      /injected audit failure/,
+    );
+  } finally {
+    MemberAuditEvent.create = originalCreate;
+  }
+  const rolledBack = await Member.findById(member._id).lean();
+  assert.equal(rolledBack.freezeState, null);
+  assert.equal(rolledBack.__v, member.__v);
+  assert.equal(await MemberAuditEvent.countDocuments({ member: member._id }), 0);
+
+  const raceMember = await createMemberFixture(2, { expiryDate: shiftDateOnly(today, 30) });
+  const [freezeResult, scanResult] = await Promise.allSettled([
+    freezeMember({
+      actorSessionToken: owner.sessionToken,
+      memberId: raceMember.memberId,
+      reason: 'Race check',
+    }),
+    scanMember({
+      actorSessionToken: owner.sessionToken,
+      memberIdentifier: raceMember.memberId,
+      bypassOperatingHours: true,
+    }),
+  ]);
+  assert.equal(freezeResult.status, 'fulfilled');
+  if (scanResult.status === 'fulfilled' && scanResult.value.blocked) {
+    assert.equal(scanResult.value.blockCode, 'frozen');
+    assert.equal(await Attendance.countDocuments({ member: raceMember._id }), 0);
+  } else {
+    assert.equal(scanResult.status, 'fulfilled');
+    assert.equal(scanResult.value.blocked, false);
+    assert.equal(await Attendance.countDocuments({ member: raceMember._id }), 1);
+  }
+  const finalMember = await Member.findById(raceMember._id).lean();
+  assert.ok(finalMember.freezeState);
+});
+
+test('rejects a stale Member version and rolls back the attempted freeze', async () => {
+  const owner = await createStaffSession();
+  const member = await createMemberFixture(1, { expiryDate: '2030-01-01' });
+  const originalUpdateOne = Member.updateOne;
+  let versionBumped = false;
+  Member.updateOne = async function updateOneWithStaleVersion(filter, update, options) {
+    if (!versionBumped && update?.$set?.freezeState) {
+      versionBumped = true;
+      await Member.collection.updateOne(
+        { _id: member._id },
+        { $inc: { __v: 1 } },
+        { session: options.session },
+      );
+    }
+    return originalUpdateOne.call(this, filter, update, options);
+  };
+  try {
+    await assert.rejects(
+      freezeMember({
+        actorSessionToken: owner.sessionToken,
+        memberId: member.memberId,
+        reason: 'Stale version',
+      }),
+      (error) => error.code === 'CONCURRENT_MODIFICATION',
+    );
+  } finally {
+    Member.updateOne = originalUpdateOne;
+  }
+  const stored = await Member.findById(member._id).lean();
+  assert.equal(stored.__v, member.__v);
+  assert.equal(stored.freezeState, null);
+  assert.equal(await MemberAuditEvent.countDocuments({ member: member._id }), 0);
+});
+
 test('validates exact monthly and quarterly prices and yearly integer-cent bounds and coverage rounding', async () => {
   const actor = await createStaffSession();
   const monthly = await createMemberFixture(1, { expiryDate: '2030-01-31' });
@@ -1814,12 +2491,19 @@ test('Member and Payment reads return only explicit allowlisted DTO fields', asy
     'balanceDueCents',
     'emergencyContact',
     'expiryDate',
+    'freezeHistory',
+    'freezeHistoryReviewReason',
+    'freezeState',
     'fullName',
+    'hasMalformedFreeze',
     'historicalUnpaidDebtCents',
     'isArchived',
+    'isFrozen',
     'joinDate',
+    'malformedFreezeReason',
     'memberId',
     'memberVersion',
+    'needsFreezeHistoryReview',
     'phone',
     'photoUrl',
     'plan',

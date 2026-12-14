@@ -7,9 +7,12 @@ import {
   getMember,
   getMemberPayments,
   listMembers,
+  freezeMember,
+  recoverMalformedFreeze,
   registerMember,
   renewMember,
   restoreMember,
+  unfreezeMember,
   updateMemberContact,
 } from '../services/memberService.js';
 import { getMemberAttendanceHistory } from '../services/attendanceService.js';
@@ -206,6 +209,58 @@ export function createMemberRouter({
       };
       if (Object.hasOwn(body, 'method')) input.method = body.method;
       return success(res, 200, await renewMember(input));
+    }),
+  );
+
+  router.post(
+    '/:memberId/freeze',
+    requireSession,
+    requireMemberStaff,
+    requireSessionCsrf,
+    asyncRoute(async (req, res) => {
+      const body = bodyObject(req);
+      allowFields(body, ['reason', 'date']);
+      const input = {
+        actorSessionToken: req.auth.sessionToken,
+        memberId: memberIdentifier(req.params.memberId),
+        reason: body.reason,
+      };
+      if (Object.hasOwn(body, 'date')) input.date = body.date;
+      return success(res, 200, await freezeMember(input));
+    }),
+  );
+
+  router.post(
+    '/:memberId/unfreeze',
+    requireSession,
+    requireMemberStaff,
+    requireSessionCsrf,
+    asyncRoute(async (req, res) => {
+      const body = bodyObject(req);
+      allowFields(body, ['date']);
+      const input = {
+        actorSessionToken: req.auth.sessionToken,
+        memberId: memberIdentifier(req.params.memberId),
+      };
+      if (Object.hasOwn(body, 'date')) input.date = body.date;
+      return success(res, 200, await unfreezeMember(input));
+    }),
+  );
+
+  router.post(
+    '/:memberId/freeze-recovery',
+    requireSession,
+    requireOwner,
+    requireSessionCsrf,
+    asyncRoute(async (req, res) => {
+      const body = bodyObject(req);
+      allowFields(body, ['note']);
+      const result = await recoverMalformedFreeze({
+        actorSessionToken: req.auth.sessionToken,
+        memberId: memberIdentifier(req.params.memberId),
+        note: body.note,
+      });
+      return success(res, 200, result);
     }),
   );
 

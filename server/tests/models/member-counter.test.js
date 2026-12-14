@@ -774,6 +774,54 @@ test('stores one canonical freeze state and structured freeze/archive histories'
   assert.equal(member.archiveHistory[0].action, 'archived');
 });
 
+test('stores explicit malformed-freeze recovery history without fabricated dates', async () => {
+  const member = await Member.create(validMember({
+    needsFreezeHistoryReview: true,
+    freezeHistoryReviewReason: 'Original freeze details require review.',
+    freezeHistory: [{
+      id: 'frz-rec-1',
+      frozenAt: null,
+      frozenDateKey: null,
+      frozenBy: null,
+      reason: 'Legacy malformed freeze (original details unavailable)',
+      unfrozenAt: new Date('2026-06-11T08:00:00.000Z'),
+      unfrozenDateKey: '2026-06-11',
+      unfrozenBy: { id: 'owner-1', name: 'Balcha', role: 'owner' },
+      daysExtended: 0,
+      previousExpiryDate: '2026-07-01',
+      newExpiryDate: '2026-07-01',
+      recoveredFromMalformedState: true,
+      requiresFreezeReview: true,
+      preservedLegacyFreezeState: {
+        isFrozen: true,
+        frozenDateKey: 'invalid',
+        legacyNote: 'Preserve this source record.',
+      },
+      preservedLegacyFreezeHistory: 'not-an-array',
+      preservedLegacyFreezeHistoryPresent: true,
+      preservedLegacyIsFrozen: { unexpected: ['legacy', null] },
+      preservedLegacyIsFrozenPresent: true,
+      recoveryNote: 'Verified legacy record.',
+    }],
+  }));
+  const stored = await Member.findById(member._id).lean();
+  assert.equal(stored.freezeHistory[0].frozenAt, null);
+  assert.equal(stored.freezeHistory[0].frozenDateKey, null);
+  assert.equal(stored.freezeHistory[0].daysExtended, 0);
+  assert.deepEqual(stored.freezeHistory[0].preservedLegacyFreezeState, {
+    isFrozen: true,
+    frozenDateKey: 'invalid',
+    legacyNote: 'Preserve this source record.',
+  });
+  assert.equal(stored.freezeHistory[0].preservedLegacyFreezeHistory, 'not-an-array');
+  assert.equal(stored.freezeHistory[0].preservedLegacyFreezeHistoryPresent, true);
+  assert.deepEqual(stored.freezeHistory[0].preservedLegacyIsFrozen, {
+    unexpected: ['legacy', null],
+  });
+  assert.equal(stored.freezeHistory[0].preservedLegacyIsFrozenPresent, true);
+  assert.equal(stored.needsFreezeHistoryReview, true);
+});
+
 test('rejects unknown freeze/archive fields and malformed archive metadata', async () => {
   await assert.rejects(
     Member.create(validMember({
