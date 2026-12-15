@@ -14,6 +14,7 @@ import {
   recordLockerAnomalyInTransaction,
   unresolvedMemberAnomaly,
 } from './lockerAnomalyReviewService.js';
+import { isValidDateOnly, toAddisDateKey } from '../utils/addisDate.js';
 
 const LOCKER_CAPACITY = 4;
 const FREEZE_REVIEW_REASON = 'Malformed freeze history was preserved during archive; Owner review is required.';
@@ -475,27 +476,12 @@ export async function releaseLockerSlot(
   );
 }
 
-function isValidDateOnly(value) {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const [year, month, day] = value.split('-').map(Number);
-  const date = new Date(year, month - 1, day);
-  return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day;
-}
-
-function formatLocalDateKey(date) {
-  return [
-    String(date.getFullYear()).padStart(4, '0'),
-    String(date.getMonth() + 1).padStart(2, '0'),
-    String(date.getDate()).padStart(2, '0'),
-  ].join('-');
-}
-
-function tryToLocalDateKey(value) {
+function tryToAddisDateKey(value) {
   if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
   if (typeof value === 'string' && isValidDateOnly(value)) return value;
 
   const date = value instanceof Date ? value : new Date(value);
-  return Number.isNaN(date.getTime()) ? null : formatLocalDateKey(date);
+  return Number.isNaN(date.getTime()) ? null : toAddisDateKey(date);
 }
 
 function isValidActorSnapshot(actor) {
@@ -509,12 +495,12 @@ function isValidActorSnapshot(actor) {
 
 function hasValidActiveFreeze(freezeState) {
   if (!freezeState || typeof freezeState !== 'object' || Array.isArray(freezeState)) return false;
-  if (!tryToLocalDateKey(freezeState.frozenDateKey) && !tryToLocalDateKey(freezeState.frozenAt)) {
+  if (!tryToAddisDateKey(freezeState.frozenDateKey) && !tryToAddisDateKey(freezeState.frozenAt)) {
     return false;
   }
   for (const field of ['frozenAt', 'frozenDateKey', 'originalExpiryDate']) {
     const value = freezeState[field];
-    if (value !== undefined && value !== null && value !== '' && !tryToLocalDateKey(value)) {
+    if (value !== undefined && value !== null && value !== '' && !tryToAddisDateKey(value)) {
       return false;
     }
   }
@@ -536,16 +522,16 @@ function hasMalformedFreezeHistory(freezeHistory) {
       const dateKey = entry[dateKeyField];
       const timestamp = entry[timestampField];
       if (
-        (dateKey !== undefined && dateKey !== null && !tryToLocalDateKey(dateKey))
-        || (timestamp !== undefined && timestamp !== null && !tryToLocalDateKey(timestamp))
-        || (!tryToLocalDateKey(dateKey) && !tryToLocalDateKey(timestamp))
+        (dateKey !== undefined && dateKey !== null && !tryToAddisDateKey(dateKey))
+        || (timestamp !== undefined && timestamp !== null && !tryToAddisDateKey(timestamp))
+        || (!tryToAddisDateKey(dateKey) && !tryToAddisDateKey(timestamp))
       ) {
         return true;
       }
     }
     return ['previousExpiryDate', 'newExpiryDate'].some((field) => {
       const value = entry[field];
-      return value !== undefined && value !== null && !tryToLocalDateKey(value);
+      return value !== undefined && value !== null && !tryToAddisDateKey(value);
     });
   });
 }
@@ -575,13 +561,13 @@ function freezeCloseout(member, archivedAt, archiveDateKey, staffSnapshot) {
     && (Array.isArray(member.freezeHistory) || member.freezeHistory === undefined)
   ) {
     const activeFreeze = member.freezeState;
-    const expiryDate = tryToLocalDateKey(member.expiryDate);
+    const expiryDate = tryToAddisDateKey(member.expiryDate);
     if (!expiryDate) {
       throw serviceError('MEMBER_DATA_INVALID', 'Member expiry date is invalid; archive was not applied.');
     }
-    const frozenDateKey = tryToLocalDateKey(activeFreeze.frozenDateKey)
-      || tryToLocalDateKey(activeFreeze.frozenAt);
-    const previousExpiryDate = tryToLocalDateKey(activeFreeze.originalExpiryDate) || expiryDate;
+    const frozenDateKey = tryToAddisDateKey(activeFreeze.frozenDateKey)
+      || tryToAddisDateKey(activeFreeze.frozenAt);
+    const previousExpiryDate = tryToAddisDateKey(activeFreeze.originalExpiryDate) || expiryDate;
     const frozenAt = activeFreeze.frozenAt
       ? new Date(activeFreeze.frozenAt)
       : new Date(`${frozenDateKey}T00:00:00`);
@@ -743,7 +729,7 @@ export async function archiveMember(
     await validateMemberForArchive(member);
 
     const archivedAt = new Date();
-    const archiveDateKey = formatLocalDateKey(archivedAt);
+    const archiveDateKey = toAddisDateKey(archivedAt);
     const staffSnapshot = actorSnapshot(actor);
     const releases = await releaseMemberLockerAssignments(member, archivedAt, session);
     for (const release of releases) {

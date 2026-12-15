@@ -1566,14 +1566,6 @@ export async function renewMember(input) {
   }
 }
 
-function formatLocalDateKey(date) {
-  return [
-    String(date.getFullYear()).padStart(4, '0'),
-    String(date.getMonth() + 1).padStart(2, '0'),
-    String(date.getDate()).padStart(2, '0'),
-  ].join('-');
-}
-
 export async function restoreMember(input) {
   const values = validateReadInput(
     input,
@@ -1618,7 +1610,7 @@ export async function restoreMember(input) {
       id: `rest-${randomUUID()}`,
       action: 'restored',
       at: restoredAt,
-      dateKey: formatLocalDateKey(restoredAt),
+      dateKey: toAddisDateKey(restoredAt),
       by: staffSnapshot,
       reason: member.archiveReason.trim(),
     };

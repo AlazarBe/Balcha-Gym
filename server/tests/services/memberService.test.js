@@ -2165,6 +2165,70 @@ test('rejects invalid shapes, unknown fields, accessors, symbols, and protected 
   assert.equal(await MemberIdempotency.countDocuments({ operation: 'member.renew' }), 0);
 });
 
+test('restoration history date keys use Addis time across host time zones', async (t) => {
+  const owner = await createStaffSession({ role: 'owner' });
+  const previousTimezone = process.env.TZ;
+  const cases = [
+    ['2026-12-15T20:59:59.999Z', '2026-12-15'],
+    ['2026-12-15T21:00:00.000Z', '2026-12-16'],
+  ];
+
+  t.mock.timers.enable({
+    apis: ['Date'],
+    now: new Date(cases[0][0]),
+  });
+
+  try {
+    let memberSequence = 1;
+    for (const timezone of ['UTC', 'America/Los_Angeles', 'Asia/Kolkata']) {
+      process.env.TZ = timezone;
+      for (const [instant, expectedDateKey] of cases) {
+        t.mock.timers.setTime(new Date(instant).getTime());
+        if (timezone === 'Asia/Kolkata' && instant === cases[0][0]) {
+          const hostLocalDate = new Date(instant);
+          assert.deepEqual(
+            [
+              hostLocalDate.getFullYear(),
+              hostLocalDate.getMonth() + 1,
+              hostLocalDate.getDate(),
+            ],
+            [2026, 12, 16],
+          );
+          assert.equal(expectedDateKey, '2026-12-15');
+        }
+        const member = await createMemberFixture(memberSequence, {
+          isArchived: true,
+          archiveDateKey: '2026-12-01',
+          archiveReason: 'Timezone boundary test.',
+          archivedBy: {
+            id: owner.staff._id.toString(),
+            name: owner.staff.name,
+            role: owner.staff.role,
+          },
+          archiveHistory: [],
+        });
+        memberSequence += 1;
+
+        await restoreMember({
+          memberId: member.memberId,
+          actorSessionToken: owner.sessionToken,
+        });
+        const restored = await Member.findById(member._id).lean();
+
+        assert.equal(restored.archiveHistory[0].dateKey, expectedDateKey);
+        assert.equal(
+          restored.archiveHistory[0].at.getTime(),
+          new Date(instant).getTime(),
+        );
+        assert.equal(restored.archiveHistory[0].action, 'restored');
+      }
+    }
+  } finally {
+    if (previousTimezone === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTimezone;
+  }
+});
+
 test('Owner restoration is soft, preserves Member history and expiry, and does not reassign lockers', async () => {
   const owner = await createStaffSession({ role: 'owner' });
   const staffSnapshot = {

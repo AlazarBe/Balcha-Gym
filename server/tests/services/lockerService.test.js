@@ -717,6 +717,91 @@ test('Owner archive releases every matching legacy slot and preserves unrelated 
   assert.deepEqual(paymentAfter, paymentBefore);
 });
 
+test('archive and freeze closeout date keys use Addis time across host time zones', async (t) => {
+  const owner = await createStaff();
+  const previousTimezone = process.env.TZ;
+  const cases = [
+    ['2026-12-15T20:59:59.999Z', '2026-12-15'],
+    ['2026-12-15T21:00:00.000Z', '2026-12-16'],
+  ];
+
+  t.mock.timers.enable({
+    apis: ['Date'],
+    now: new Date(cases[0][0]),
+  });
+
+  try {
+    for (const timezone of ['UTC', 'America/Los_Angeles', 'Asia/Kolkata']) {
+      process.env.TZ = timezone;
+      for (const [instant, expectedDateKey] of cases) {
+        t.mock.timers.setTime(new Date(instant).getTime());
+        if (timezone === 'Asia/Kolkata' && instant === cases[0][0]) {
+          const hostLocalDate = new Date(instant);
+          assert.deepEqual(
+            [
+              hostLocalDate.getFullYear(),
+              hostLocalDate.getMonth() + 1,
+              hostLocalDate.getDate(),
+            ],
+            [2026, 12, 16],
+          );
+          assert.equal(expectedDateKey, '2026-12-15');
+        }
+        const member = await createMember();
+        const result = await archiveMember({
+          memberId: member._id,
+          reason: 'Timezone boundary test.',
+          actorSessionToken: owner.sessionToken,
+        });
+        const archived = await Member.findById(member._id).lean();
+
+        assert.equal(result.archiveDateKey, expectedDateKey);
+        assert.equal(archived.archiveDateKey, expectedDateKey);
+        assert.equal(archived.archiveHistory[0].dateKey, expectedDateKey);
+      }
+    }
+
+    process.env.TZ = 'America/Los_Angeles';
+    const frozenAt = new Date(cases[0][0]);
+    const frozenMember = await createMember();
+    await Member.collection.updateOne(
+      { _id: frozenMember._id },
+      {
+        $set: {
+          freezeState: {
+            frozenAt,
+            reason: 'Timezone boundary test.',
+            frozenBy: { id: String(owner._id), name: owner.name, role: owner.role },
+            originalExpiryDate: '2027-01-01',
+          },
+        },
+      },
+    );
+    t.mock.timers.setTime(new Date(cases[1][0]).getTime());
+    await archiveMember({
+      memberId: frozenMember._id,
+      reason: 'Archive during freeze.',
+      actorSessionToken: owner.sessionToken,
+    });
+    const archivedFrozenMember = await Member.findById(frozenMember._id).lean();
+    assert.equal(archivedFrozenMember.archiveDateKey, '2026-12-16');
+    assert.equal(archivedFrozenMember.archiveHistory[0].dateKey, '2026-12-16');
+    assert.equal(archivedFrozenMember.freezeHistory[0].frozenDateKey, '2026-12-15');
+    assert.equal(archivedFrozenMember.freezeHistory[0].unfrozenDateKey, '2026-12-16');
+    assert.equal(
+      archivedFrozenMember.freezeHistory[0].frozenAt.getTime(),
+      frozenAt.getTime(),
+    );
+    assert.equal(
+      archivedFrozenMember.freezeHistory[0].unfrozenAt.getTime(),
+      new Date(cases[1][0]).getTime(),
+    );
+  } finally {
+    if (previousTimezone === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTimezone;
+  }
+});
+
 test('archive closes a valid freeze without extending expiry', async () => {
   const owner = await createStaff();
   const member = await createMember({
