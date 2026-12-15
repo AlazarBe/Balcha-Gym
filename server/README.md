@@ -65,6 +65,33 @@ and requires a TTY that supports hidden password entry. Production bootstrap rem
 disabled until a separately approved procedure exists. Tests call the bootstrap service
 directly against the isolated replica-set fixture.
 
+Scan legacy Locker records and persist malformed layouts and unresolved Member references
+for review:
+
+```bash
+npm run quarantine:legacy-lockers --prefix server
+```
+
+The command is local-only: it accepts only a single literal `127.0.0.1` `mongodb://`
+endpoint with an explicit database path matching `MONGODB_DB_NAME`. It rejects production
+and test modes, hostnames, SRV and multi-host URIs, URI query options (including proxy and
+replica-set options), and malformed or ambiguous database paths, regardless of whether
+settings came from the shell or `.env`. It connects with direct single-host routing, requires a local
+transaction-capable replica set (mongos is rejected), checks transaction support before
+loading application models or creating indexes, then reuses that same connection for the
+scan. The scan runs in a transaction, keeps source Locker records
+unchanged, and creates pending reviews without applying repairs. Its report distinguishes
+Lockers inspected, anomalies detected, reviews inserted, and existing reviews deduplicated.
+Review IDs use issue-specific v2 fingerprints derived from the authoritative raw BSON
+source in the same transaction; full source snapshots are retained separately. Unsupported
+fingerprint values abort detection rather than collapsing to a shared identity. Existing
+legacy review records are preserved and may coexist with a new v2 review after rollout.
+
+New Locker assignment and release history events retain an immutable actor snapshot
+(`id`, `name`, and `role`) from the authenticated Staff record at event time, alongside
+the existing `actorStaffId` reference. Historical Locker events are not rewritten;
+legacy events may have no `actorSnapshot`, and reads leave that field absent.
+
 Run the existing frontend independently:
 
 ```bash

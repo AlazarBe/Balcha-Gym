@@ -14,3 +14,4 @@ export { MemberIdempotency } from './memberIdempotency.js';
 export { MemberAuditEvent } from './memberAuditEvent.js';
 export { Locker } from './locker.js';
 export { LockerAssignmentEvent } from './lockerAssignmentEvent.js';
+export { LockerAnomalyReview } from './lockerAnomalyReview.js';

@@ -4,6 +4,7 @@ import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import {
   Locker,
+  LockerAnomalyReview,
   LockerAssignmentEvent,
   Member,
   Payment,
@@ -25,7 +26,15 @@ let nextStaff = 1;
 let nextMember = 1;
 let nextLocker = 100;
 
-const models = [Staff, Member, Locker, LockerAssignmentEvent, Payment, Session];
+const models = [
+  Staff,
+  Member,
+  Locker,
+  LockerAnomalyReview,
+  LockerAssignmentEvent,
+  Payment,
+  Session,
+];
 
 test.before(async () => {
   replicaSet = await MongoMemoryReplSet.create({
@@ -167,6 +176,9 @@ test('requires session authentication and ignores caller-supplied Staff IDs', as
     slotNumber: 1,
     memberId: member._id,
     actorStaffId: owner._id,
+    actorName: owner.name,
+    actorRole: owner.role,
+    actorSnapshot: { id: String(owner._id), name: owner.name, role: owner.role },
     actorSessionToken: receptionist.sessionToken,
   });
 
@@ -180,6 +192,11 @@ test('requires session authentication and ignores caller-supplied Staff IDs', as
   assert.equal(events.length, 1);
   assert.equal(events[0].actorStaffId.toString(), receptionist._id.toString());
   assert.notEqual(events[0].actorStaffId.toString(), owner._id.toString());
+  assert.deepEqual(events[0].actorSnapshot, {
+    id: String(receptionist._id),
+    name: receptionist.name,
+    role: receptionist.role,
+  });
 });
 
 test('rejects invalid, expired, and revoked session tokens without mutations', async () => {
@@ -235,6 +252,13 @@ test('assigns a Member, records the actor, and increments __v exactly once', asy
       slotNumber: 2,
       memberId: member._id,
       actorStaffId: impersonatedOwner._id,
+      actorName: impersonatedOwner.name,
+      actorRole: impersonatedOwner.role,
+      actorSnapshot: {
+        id: String(impersonatedOwner._id),
+        name: impersonatedOwner.name,
+        role: impersonatedOwner.role,
+      },
       actorSessionToken: receptionist.sessionToken,
     },
   );
@@ -252,6 +276,11 @@ test('assigns a Member, records the actor, and increments __v exactly once', asy
   assert.equal(events[0].slotNumber, 2);
   assert.equal(events[0].actorStaffId.toString(), receptionist._id.toString());
   assert.notEqual(events[0].actorStaffId.toString(), impersonatedOwner._id.toString());
+  assert.deepEqual(events[0].actorSnapshot, {
+    id: String(receptionist._id),
+    name: receptionist.name,
+    role: receptionist.role,
+  });
 });
 
 test('rejects missing and archived Members and invalid slot numbers', async () => {
@@ -348,6 +377,7 @@ test('rejects occupied slots and duplicate assignment without changing persisted
 
 test('reassigns atomically with release and assignment events and one version increment', async () => {
   const owner = await createStaff();
+  const receptionist = await createStaff('receptionist');
   const member = await createMember();
   const oldLocker = await createLockerRecord(owner);
   const newLocker = await createLockerRecord(owner);
@@ -365,7 +395,7 @@ test('reassigns atomically with release and assignment events and one version in
       lockerNumber: newLocker.number,
       slotNumber: 3,
       memberId: member._id,
-      actorSessionToken: owner.sessionToken,
+      actorSessionToken: receptionist.sessionToken,
     },
   );
 
@@ -384,6 +414,26 @@ test('reassigns atomically with release and assignment events and one version in
   );
   assert.equal(events.filter(({ action }) => action === 'released')[0].slotNumber, 1);
   assert.ok(events.some(({ action, slotNumber }) => action === 'assigned' && slotNumber === 3));
+  const initialAssignment = events.find(
+    ({ action, locker: eventLocker }) => action === 'assigned' && eventLocker.equals(oldLocker._id),
+  );
+  const reassignmentEvents = events.filter(
+    ({ action, locker: eventLocker }) => eventLocker.equals(newLocker._id)
+      || (eventLocker.equals(oldLocker._id) && action === 'released'),
+  );
+  assert.deepEqual(initialAssignment.actorSnapshot, {
+    id: String(owner._id),
+    name: owner.name,
+    role: owner.role,
+  });
+  assert.equal(reassignmentEvents.length, 2);
+  for (const event of reassignmentEvents) {
+    assert.deepEqual(event.actorSnapshot, {
+      id: String(receptionist._id),
+      name: receptionist.name,
+      role: receptionist.role,
+    });
+  }
 });
 
 test('reassignment can place an unassigned Member and rejects occupied destinations', async () => {
@@ -502,6 +552,37 @@ test('releases an assigned slot and increments the Member version once', async (
   assert.equal(storedMember.__v, 2);
   assert.equal(storedLocker.slots[3].member, null);
   assert.deepEqual(events.map(({ action }) => action).sort(), ['assigned', 'released']);
+  const releaseEvent = events.find(({ action }) => action === 'released');
+  assert.deepEqual(releaseEvent.actorSnapshot, {
+    id: String(owner._id),
+    name: owner.name,
+    role: owner.role,
+  });
+});
+
+test('Locker event snapshots remain unchanged after Staff profile and status changes', async () => {
+  const receptionist = await createStaff('receptionist');
+  const member = await createMember();
+  const locker = await createLockerRecord(receptionist);
+  const originalSnapshot = {
+    id: String(receptionist._id),
+    name: receptionist.name,
+    role: receptionist.role,
+  };
+
+  await assignMemberToLocker({
+    lockerNumber: locker.number,
+    slotNumber: 1,
+    memberId: member._id,
+    actorSessionToken: receptionist.sessionToken,
+  });
+  await Staff.collection.updateOne(
+    { _id: receptionist._id },
+    { $set: { name: 'Updated Staff Name', role: 'owner', status: 'deactivated' } },
+  );
+
+  const event = await LockerAssignmentEvent.findOne({ member: member._id }).lean();
+  assert.deepEqual(event.actorSnapshot, originalSnapshot);
 });
 
 test('releasing an empty slot is a no-op with no event or version change', async () => {
@@ -582,6 +663,13 @@ test('Owner archive releases every matching legacy slot and preserves unrelated 
       memberId: member._id,
       reason: 'Membership cancelled.',
       actorStaffId: spoofedActor._id,
+      actorName: spoofedActor.name,
+      actorRole: spoofedActor.role,
+      actorSnapshot: {
+        id: String(spoofedActor._id),
+        name: spoofedActor.name,
+        role: spoofedActor.role,
+      },
       actorSessionToken: owner.sessionToken,
     },
   );
@@ -609,6 +697,13 @@ test('Owner archive releases every matching legacy slot and preserves unrelated 
     { slotNumber: 1, action: 'released' },
     { slotNumber: 2, action: 'released' },
   ]);
+  for (const event of events) {
+    assert.deepEqual(event.actorSnapshot, {
+      id: String(owner._id),
+      name: owner.name,
+      role: owner.role,
+    });
+  }
   for (const field of [
     'balanceDueCents',
     'historicalUnpaidDebtCents',

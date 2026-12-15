@@ -2216,6 +2216,11 @@ test('Owner restoration is soft, preserves Member history and expiry, and does n
     slotNumber: 1,
     action: 'released',
     actorStaffId: owner.staff._id,
+    actorSnapshot: {
+      id: String(owner.staff._id),
+      name: owner.staff.name,
+      role: owner.staff.role,
+    },
   });
 
   const before = await Member.findById(member._id).lean();

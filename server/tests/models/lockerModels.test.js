@@ -10,12 +10,18 @@ let mongo;
 let nextLockerNumber = 100;
 
 function validEvent(overrides = {}) {
+  const actorStaffId = overrides.actorStaffId || new mongoose.Types.ObjectId();
   return {
     member: new mongoose.Types.ObjectId(),
     locker: new mongoose.Types.ObjectId(),
     slotNumber: 1,
     action: 'assigned',
-    actorStaffId: new mongoose.Types.ObjectId(),
+    actorStaffId,
+    actorSnapshot: {
+      id: String(actorStaffId),
+      name: 'Test Owner',
+      role: 'owner',
+    },
     ...overrides,
   };
 }
@@ -159,6 +165,77 @@ test('requires event references and accepts only valid actions', async () => {
   await assert.rejects(
     new LockerAssignmentEvent(validEvent({ slotNumber: 1.5 })).validate(),
   );
+});
+
+test('requires a strict immutable actor snapshot with a supported Staff role', async () => {
+  const event = new LockerAssignmentEvent(validEvent());
+  await event.validate();
+  assert.equal(event.actorSnapshot.id, String(event.actorStaffId));
+  assert.equal(LockerAssignmentEvent.schema.path('actorSnapshot').options.immutable, true);
+  assert.equal(LockerAssignmentEvent.schema.path('actorSnapshot').schema.options.strict, 'throw');
+
+  for (const field of ['id', 'name', 'role']) {
+    const invalid = validEvent();
+    delete invalid.actorSnapshot[field];
+    await assert.rejects(new LockerAssignmentEvent(invalid).validate());
+  }
+  await assert.rejects(
+    new LockerAssignmentEvent(validEvent({
+      actorSnapshot: { id: 'staff-1', name: 'Test Staff', role: 'manager' },
+    })).validate(),
+  );
+  await assert.rejects(
+    new LockerAssignmentEvent(validEvent({
+      actorSnapshot: { id: 'staff-1', name: 'Test Staff', role: 'owner', supplied: true },
+    })).validate(),
+    /StrictModeError|strict mode/i,
+  );
+});
+
+test('requires actorSnapshot.id to match a valid actorStaffId', async () => {
+  const mismatchedSnapshot = validEvent();
+  mismatchedSnapshot.actorSnapshot.id = new mongoose.Types.ObjectId().toString();
+  await assert.rejects(
+    new LockerAssignmentEvent(mismatchedSnapshot).validate(),
+    /actorSnapshot\.id must match actorStaffId/,
+  );
+
+  const missingActorId = validEvent();
+  delete missingActorId.actorStaffId;
+  await assert.rejects(
+    new LockerAssignmentEvent(missingActorId).validate(),
+    /actorStaffId/,
+  );
+
+  await assert.rejects(
+    new LockerAssignmentEvent(validEvent({ actorStaffId: 'not-an-object-id' })).validate(),
+    /actorStaffId/,
+  );
+
+  const malformedSnapshotId = validEvent();
+  malformedSnapshotId.actorSnapshot.id = 'not-an-object-id';
+  await assert.rejects(
+    new LockerAssignmentEvent(malformedSnapshotId).validate(),
+    /actorSnapshot\.id must match actorStaffId/,
+  );
+});
+
+test('legacy Locker events without actor snapshots remain readable and unchanged', async () => {
+  const legacyEvent = {
+    _id: new mongoose.Types.ObjectId(),
+    member: new mongoose.Types.ObjectId(),
+    locker: new mongoose.Types.ObjectId(),
+    slotNumber: 1,
+    action: 'released',
+    actorStaffId: new mongoose.Types.ObjectId(),
+    createdAt: new Date('2025-01-01T00:00:00.000Z'),
+  };
+  await LockerAssignmentEvent.collection.insertOne(legacyEvent);
+
+  const loaded = await LockerAssignmentEvent.findById(legacyEvent._id).lean();
+  assert.ok(loaded);
+  assert.equal(loaded.actorSnapshot, undefined);
+  assert.equal(loaded.actorStaffId.toString(), legacyEvent.actorStaffId.toString());
 });
 
 test('generates event timestamps and rejects caller-supplied timestamps', async () => {

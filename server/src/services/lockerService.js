@@ -2,11 +2,18 @@ import { randomUUID } from 'node:crypto';
 import mongoose from 'mongoose';
 import {
   Locker,
+  LockerAnomalyReview,
   LockerAssignmentEvent,
   Member,
 } from '../models/index.js';
 import { withAuthenticationTransaction } from './authServiceUtils.js';
 import { fenceAuthenticatedSessionInTransaction } from './sessionService.js';
+import {
+  getLockerLayoutAnomalies,
+  getLockerLayoutIssues,
+  recordLockerAnomalyInTransaction,
+  unresolvedMemberAnomaly,
+} from './lockerAnomalyReviewService.js';
 
 const LOCKER_CAPACITY = 4;
 const FREEZE_REVIEW_REASON = 'Malformed freeze history was preserved during archive; Owner review is required.';
@@ -66,8 +73,11 @@ function translateDuplicateKey(error) {
 }
 
 async function withLockerTransaction(actorSessionToken, allowedRoles, operation) {
+  await LockerAnomalyReview.init();
+  let deferredAnomalyError;
   try {
-    return await withAuthenticationTransaction(async (session) => {
+    const result = await withAuthenticationTransaction(async (session) => {
+      deferredAnomalyError = null;
       const { staff: actor } = await fenceAuthenticatedSessionInTransaction(
         actorSessionToken,
         session,
@@ -75,8 +85,20 @@ async function withLockerTransaction(actorSessionToken, allowedRoles, operation)
       if (!allowedRoles.includes(actor.role)) {
         throw serviceError('NOT_AUTHORIZED', 'An active authorized Staff account is required.');
       }
-      return operation(session, actor);
+      try {
+        return await operation(session, actor);
+      } catch (error) {
+        if (!Array.isArray(error.lockerAnomalies) && !error.lockerAnomaly) throw error;
+        const anomalies = error.lockerAnomalies || [error.lockerAnomaly];
+        for (const anomaly of anomalies) {
+          await recordLockerAnomalyInTransaction({ ...anomaly, session });
+        }
+        deferredAnomalyError = error;
+        return null;
+      }
     });
+    if (deferredAnomalyError) throw deferredAnomalyError;
+    return result;
   } catch (error) {
     throw translateDuplicateKey(error);
   }
@@ -99,10 +121,38 @@ function assertMemberVersion(member) {
   }
 }
 
+function anomaliesForMissingMember(locker, memberId) {
+  const anomalies = getLockerLayoutAnomalies(locker);
+
+  if (Array.isArray(locker.slots)) {
+    locker.slots.forEach((slot, index) => {
+      if (slot?.member?.equals?.(memberId)) {
+        anomalies.push(unresolvedMemberAnomaly(locker, memberId, index));
+      }
+    });
+  } else if (locker.slots?.member?.equals?.(memberId)) {
+    anomalies.push(unresolvedMemberAnomaly(locker, memberId, null));
+  }
+  return anomalies;
+}
+
 async function loadMember(memberId, session) {
   const id = requireObjectId(memberId, 'Member ID');
   const member = await Member.collection.findOne({ _id: id }, { session });
   if (!member) {
+    const lockers = await Locker.collection.find(
+      { 'slots.member': id },
+      { session },
+    ).toArray();
+    if (lockers.length > 0) {
+      const anomalies = lockers.flatMap((locker) => anomaliesForMissingMember(locker, id));
+      const error = serviceError(
+        'LEGACY_MEMBER_UNRESOLVED',
+        'Locker assignments reference a Member record that does not exist.',
+      );
+      error.lockerAnomalies = anomalies;
+      throw error;
+    }
     throw serviceError('MEMBER_NOT_FOUND', 'Member was not found.');
   }
   assertMemberVersion(member);
@@ -116,40 +166,41 @@ async function loadMember(memberId, session) {
 }
 
 function assertLockerLayout(locker) {
-  if (
-    !locker
-    || locker.capacity !== LOCKER_CAPACITY
-    || !Array.isArray(locker.slots)
-    || locker.slots.length !== LOCKER_CAPACITY
-  ) {
-    throw serviceError('LEGACY_LOCKER_INVALID', 'Locker slot data is malformed and cannot be changed safely.');
+  const anomalies = getLockerLayoutAnomalies(locker);
+  if (anomalies.length > 0) {
+    const error = serviceError(
+      'LEGACY_LOCKER_INVALID',
+      'Locker slot data is malformed and cannot be changed safely.',
+    );
+    error.lockerAnomalies = anomalies;
+    throw error;
   }
+}
 
-  const slotNumbers = new Set();
-  const assignedMembers = new Set();
-  for (const slot of locker.slots) {
-    if (
-      !slot
-      || !Number.isSafeInteger(slot.slotNumber)
-      || slot.slotNumber < 1
-      || slot.slotNumber > LOCKER_CAPACITY
-      || slotNumbers.has(slot.slotNumber)
-      || (slot.member !== null && !(slot.member instanceof mongoose.Types.ObjectId))
-    ) {
-      throw serviceError('LEGACY_LOCKER_INVALID', 'Locker slot data is malformed and cannot be changed safely.');
-    }
-    slotNumbers.add(slot.slotNumber);
+async function assertNoUnresolvedMembers(locker, session) {
+  const memberIds = [...new Map(locker.slots
+    .filter(({ member }) => member instanceof mongoose.Types.ObjectId)
+    .map(({ member }) => [member.toHexString(), member])).values()];
+  if (memberIds.length === 0) return;
 
-    if (slot.member) {
-      const memberId = slot.member.toHexString();
-      if (assignedMembers.has(memberId)) {
-        throw serviceError('LEGACY_LOCKER_INVALID', 'Duplicate legacy assignments require explicit review.');
-      }
-      assignedMembers.add(memberId);
-    }
-  }
-  if (slotNumbers.size !== LOCKER_CAPACITY) {
-    throw serviceError('LEGACY_LOCKER_INVALID', 'Locker slot data is malformed and cannot be changed safely.');
+  const foundMembers = await Member.collection.find(
+    { _id: { $in: memberIds } },
+    { session },
+  ).project({ _id: 1 }).toArray();
+  const foundIds = new Set(foundMembers.map(({ _id }) => _id.toHexString()));
+  const unresolved = locker.slots.flatMap((slot, index) => (
+    slot.member instanceof mongoose.Types.ObjectId
+      && !foundIds.has(slot.member.toHexString())
+      ? [unresolvedMemberAnomaly(locker, slot.member, index)]
+      : []
+  ));
+  if (unresolved.length > 0) {
+    const error = serviceError(
+      'MEMBER_NOT_FOUND',
+      'Member was not found.',
+    );
+    error.lockerAnomalies = unresolved;
+    throw error;
   }
 }
 
@@ -165,6 +216,7 @@ async function findLockerByNumber(number, session) {
     throw serviceError('LEGACY_LOCKER_AMBIGUOUS', `Locker #${number} has duplicate legacy records.`);
   }
   assertLockerLayout(lockers[0]);
+  await assertNoUnresolvedMembers(lockers[0], session);
   return lockers[0];
 }
 
@@ -184,6 +236,7 @@ async function findAssignments(memberId, session) {
 
   for (const locker of lockers) {
     assertLockerLayout(locker);
+    await assertNoUnresolvedMembers(locker, session);
     for (const slot of locker.slots) {
       if (slot.member?.equals(memberId)) {
         assignments.push({ locker, slotNumber: slot.slotNumber });
@@ -207,13 +260,14 @@ async function setLockerSlot({ lockerId, slotNumber, expectedMember, nextMember,
   }
 }
 
-async function createAssignmentEvent({ memberId, lockerId, slotNumber, action, actorId, session }) {
+async function createAssignmentEvent({ memberId, lockerId, slotNumber, action, actor, session }) {
   const [event] = await LockerAssignmentEvent.create([{
     member: memberId,
     locker: lockerId,
     slotNumber,
     action,
-    actorStaffId: actorId,
+    actorStaffId: actor._id,
+    actorSnapshot: actorSnapshot(actor),
   }], { session });
   return event;
 }
@@ -285,7 +339,7 @@ export async function assignMemberToLocker(
       lockerId: locker._id,
       slotNumber: slot,
       action: 'assigned',
-      actorId: actor._id,
+      actor,
       session,
     });
     const memberVersion = await compareAndSwapMember(member, session);
@@ -339,7 +393,7 @@ export async function reassignMemberLocker(
         lockerId: assignment.locker._id,
         slotNumber: assignment.slotNumber,
         action: 'released',
-        actorId: actor._id,
+        actor,
         session,
       });
     }
@@ -356,7 +410,7 @@ export async function reassignMemberLocker(
       lockerId: destinationLocker._id,
       slotNumber: slot,
       action: 'assigned',
-      actorId: actor._id,
+      actor,
       session,
     });
     const memberVersion = await compareAndSwapMember(member, session);
@@ -403,7 +457,7 @@ export async function releaseLockerSlot(
       lockerId: locker._id,
       slotNumber: slot,
       action: 'released',
-      actorId: actor._id,
+      actor,
       session,
     });
     const memberVersion = await compareAndSwapMember(member, session);
@@ -570,24 +624,53 @@ function freezeCloseout(member, archivedAt, archiveDateKey, staffSnapshot) {
   return { set, push };
 }
 
-async function releaseMemberLockerAssignments(member, actor, archivedAt, session) {
+async function releaseMemberLockerAssignments(member, archivedAt, session) {
   const lockers = await Locker.collection
     .find({ 'slots.member': member._id }, { session })
     .toArray();
   const releases = [];
 
   for (const locker of lockers) {
-    if (!Array.isArray(locker.slots)) {
-      throw serviceError('LEGACY_ASSIGNMENT_INVALID', 'Malformed locker assignments require explicit review.');
+    const layoutIssues = getLockerLayoutIssues(locker);
+    if (
+      layoutIssues.length > 0
+      && layoutIssues.every(({ duplicateMemberAssignments }) => duplicateMemberAssignments)
+    ) {
+      for (const anomaly of getLockerLayoutAnomalies(locker)) {
+        await recordLockerAnomalyInTransaction({ ...anomaly, session });
+      }
+    } else if (layoutIssues.length > 0) {
+      assertLockerLayout(locker);
     }
+    await assertNoUnresolvedMembers(locker, session);
     const matches = locker.slots.filter((slot) => slot?.member?.equals?.(member._id));
     if (matches.length === 0) {
-      throw serviceError('LEGACY_ASSIGNMENT_INVALID', 'Malformed locker assignments require explicit review.');
+      const error = serviceError('LEGACY_ASSIGNMENT_INVALID', 'Malformed locker assignments require explicit review.');
+      error.lockerAnomaly = {
+        lockerId: locker._id,
+        anomalyType: 'malformed-locker-layout',
+        anomalyIdentity: 'layout:assignment-query-mismatch:slots.member',
+        memberId: member._id,
+        reason: 'Locker query matched an assignment but no matching slot could be identified.',
+      };
+      throw error;
     }
-    if (matches.some((slot) => !Number.isSafeInteger(slot.slotNumber)
-      || slot.slotNumber < 1
-      || slot.slotNumber > LOCKER_CAPACITY)) {
-      throw serviceError('LEGACY_ASSIGNMENT_INVALID', 'A matching legacy locker slot has an invalid slot number.');
+    const invalidSlotIndex = locker.slots.findIndex((slot) => matches.includes(slot)
+      && (!Number.isSafeInteger(slot.slotNumber)
+        || slot.slotNumber < 1
+        || slot.slotNumber > LOCKER_CAPACITY));
+    if (invalidSlotIndex !== -1) {
+      const [anomaly] = getLockerLayoutAnomalies(locker)
+        .filter((issue) => issue.code === 'slot-number-invalid')
+        .filter((issue) => issue.slotIndex === invalidSlotIndex);
+      const error = serviceError('LEGACY_ASSIGNMENT_INVALID', 'A matching legacy locker slot has an invalid slot number.');
+      error.lockerAnomaly = anomaly || {
+        lockerId: locker._id,
+        anomalyType: 'malformed-locker-layout',
+        anomalyIdentity: `layout:slot-number-invalid:slots[${invalidSlotIndex}].slotNumber`,
+        reason: 'A matching legacy locker slot has an invalid slot number.',
+      };
+      throw error;
     }
 
     // Preserve unrelated legacy slot payloads instead of revalidating or replacing the full array.
@@ -617,7 +700,6 @@ async function releaseMemberLockerAssignments(member, actor, archivedAt, session
         lockerId: locker._id,
         slotNumber: slot.slotNumber,
         action: 'released',
-        actorId: actor._id,
       });
     }
   }
@@ -635,7 +717,22 @@ export async function archiveMember(
 
   return withLockerTransaction(actorSessionToken, ['owner'], async (session, actor) => {
     const member = await Member.collection.findOne({ _id: id }, { session });
-    if (!member) throw serviceError('MEMBER_NOT_FOUND', 'Member was not found.');
+    if (!member) {
+      const lockers = await Locker.collection.find(
+        { 'slots.member': id },
+        { session },
+      ).toArray();
+      const anomalies = lockers.flatMap((locker) => anomaliesForMissingMember(locker, id));
+      if (anomalies.length > 0) {
+        const error = serviceError(
+          'LEGACY_MEMBER_UNRESOLVED',
+          'Locker assignments reference a Member record that does not exist.',
+        );
+        error.lockerAnomalies = anomalies;
+        throw error;
+      }
+      throw serviceError('MEMBER_NOT_FOUND', 'Member was not found.');
+    }
     if (member.isArchived === true) {
       throw serviceError('MEMBER_ALREADY_ARCHIVED', 'Member is already archived.');
     }
@@ -648,9 +745,9 @@ export async function archiveMember(
     const archivedAt = new Date();
     const archiveDateKey = formatLocalDateKey(archivedAt);
     const staffSnapshot = actorSnapshot(actor);
-    const releases = await releaseMemberLockerAssignments(member, actor, archivedAt, session);
+    const releases = await releaseMemberLockerAssignments(member, archivedAt, session);
     for (const release of releases) {
-      await createAssignmentEvent({ ...release, session });
+      await createAssignmentEvent({ ...release, actor, session });
     }
 
     const freezeUpdate = freezeCloseout(member, archivedAt, archiveDateKey, staffSnapshot);

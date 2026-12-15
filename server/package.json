@@ -9,7 +9,8 @@
     "test": "node --test --test-concurrency=1 tests/**/*.test.js",
     "test:watch": "node --test --watch --test-concurrency=1 tests/**/*.test.js",
     "lint": "eslint src tests",
-    "bootstrap:owner": "node src/cli/bootstrap-owner.js"
+    "bootstrap:owner": "node src/cli/bootstrap-owner.js",
+    "quarantine:legacy-lockers": "node src/cli/quarantine-legacy-lockers.js"
   },
   "dependencies": {
     "argon2": "^0.45.2",

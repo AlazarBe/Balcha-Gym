@@ -8,6 +8,7 @@ import {
   Counter,
   EnrollmentInvitation,
   Locker,
+  LockerAnomalyReview,
   LockerAssignmentEvent,
   Member,
   Payment,
@@ -45,6 +46,7 @@ const models = [
   Counter,
   EnrollmentInvitation,
   Locker,
+  LockerAnomalyReview,
   LockerAssignmentEvent,
   Member,
   Payment,
@@ -253,6 +255,14 @@ test('assigns, reassigns, and releases with session-derived actor attribution', 
     'released',
   ]);
   assert.ok(events.every((event) => event.actorStaffId.equals(receptionist.staff._id)));
+  assert.ok(events.every((event) => {
+    assert.deepEqual(event.actorSnapshot, {
+      id: String(receptionist.staff._id),
+      name: receptionist.staff.name,
+      role: receptionist.staff.role,
+    });
+    return true;
+  }));
 });
 
 test('Owner archive releases assigned slots and preserves payment history', async () => {
@@ -298,6 +308,11 @@ test('Owner archive releases assigned slots and preserves payment history', asyn
   const releaseEvent = events.find((event) => event.action === 'released');
   assert.ok(releaseEvent);
   assert.ok(releaseEvent.actorStaffId.equals(owner.staff._id));
+  assert.deepEqual(releaseEvent.actorSnapshot, {
+    id: String(owner.staff._id),
+    name: owner.staff.name,
+    role: owner.staff.role,
+  });
   assert.equal(String(storedPayment._id), String(payment._id));
 });
 

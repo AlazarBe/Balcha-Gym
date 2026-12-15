@@ -52,6 +52,7 @@ const lockerServiceErrorResponses = Object.freeze({
   MEMBER_VERSION_EXHAUSTED: [500, 'An unexpected server error occurred.'],
   LEGACY_LOCKER_INVALID: [500, 'An unexpected server error occurred.'],
   LEGACY_ASSIGNMENT_INVALID: [500, 'An unexpected server error occurred.'],
+  LEGACY_MEMBER_UNRESOLVED: [500, 'An unexpected server error occurred.'],
 });
 
 export function createErrorHandler(logger) {
