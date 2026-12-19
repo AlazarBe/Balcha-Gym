@@ -67,10 +67,14 @@ function Navigation() {
     return () => clearInterval(timer);
   }, []);
 
-  function handleLogout() {
+  async function handleLogout() {
     if (window.confirm(t('nav.logoutConfirm'))) {
-      logout();
-      navigate('/login');
+      try {
+        await logout();
+        navigate('/login');
+      } catch (err) {
+        window.alert(err?.message || 'Unable to log out. Please try again.');
+      }
     }
   }
 

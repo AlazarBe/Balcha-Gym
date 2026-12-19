@@ -31,6 +31,8 @@ import { AppError } from '../errors/AppError.js';
 import {
   assignMemberToLocker,
   createLocker,
+  getLockerAssignmentHistory,
+  listLockers,
   reassignMemberLocker,
   releaseLockerSlot,
 } from '../services/lockerService.js';
@@ -160,6 +162,56 @@ function requestPathInteger(value, label, maximum = Number.MAX_SAFE_INTEGER) {
   return parsed;
 }
 
+function lockerReadQuery(query, allowedFields, label) {
+  if (!query || typeof query !== 'object' || Array.isArray(query)) {
+    throw new AppError(`${label} is invalid.`, 400, 'VALIDATION_ERROR');
+  }
+  for (const key of Object.keys(query)) {
+    if (!allowedFields.has(key) || typeof query[key] !== 'string') {
+      throw new AppError(`${label} is invalid.`, 400, 'VALIDATION_ERROR');
+    }
+  }
+
+  const result = {};
+  if (Object.hasOwn(query, 'limit')) {
+    result.limit = requestPathInteger(query.limit, 'Page size', 100);
+  }
+  if (Object.hasOwn(query, 'cursor')) result.cursor = query.cursor;
+  return result;
+}
+
+function lockerHistoryQuery(query) {
+  const allowedFields = new Set([
+    'lockerNumber',
+    'slotNumber',
+    'memberId',
+    'limit',
+    'cursor',
+  ]);
+  const result = lockerReadQuery(query, allowedFields, 'Locker history query');
+  if (Object.hasOwn(query, 'lockerNumber')) {
+    result.lockerNumber = requestPathInteger(query.lockerNumber, 'Locker number');
+  }
+  if (Object.hasOwn(query, 'slotNumber')) {
+    result.slotNumber = requestPathInteger(query.slotNumber, 'Slot number', 4);
+  }
+  if (Object.hasOwn(query, 'memberId')) {
+    const memberId = query.memberId;
+    if (!/^(?:GYM-\d{4,}|[a-f\d]{24})$/i.test(memberId)) {
+      throw new AppError('Member identifier is invalid.', 400, 'VALIDATION_ERROR');
+    }
+    result.memberId = memberId;
+  }
+  if (
+    result.lockerNumber === undefined
+    && result.slotNumber === undefined
+    && result.memberId === undefined
+  ) {
+    throw new AppError('At least one Locker history filter is required.', 400, 'VALIDATION_ERROR');
+  }
+  return result;
+}
+
 function success(res, status, data) {
   return res.status(status).json({ status: 'ok', data });
 }
@@ -190,6 +242,34 @@ export function createAuthRouter({ config, rateLimiter }) {
     requestObjectId,
     success,
   }));
+
+  router.get(
+    '/lockers',
+    requireSession,
+    requireLockerStaff,
+    asyncRoute(async (req, res) => {
+      const filters = lockerReadQuery(req.query, new Set(['limit', 'cursor']), 'Locker list query');
+      const result = await listLockers({
+        actorSessionToken: req.auth.sessionToken,
+        ...filters,
+      });
+      return success(res, 200, result);
+    }),
+  );
+
+  router.get(
+    '/locker-assignments',
+    requireSession,
+    requireLockerStaff,
+    asyncRoute(async (req, res) => {
+      const filters = lockerHistoryQuery(req.query);
+      const result = await getLockerAssignmentHistory({
+        actorSessionToken: req.auth.sessionToken,
+        ...filters,
+      });
+      return success(res, 200, result);
+    }),
+  );
 
   router.post(
     '/lockers',

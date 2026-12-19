@@ -1,10 +1,185 @@
 import { expect, test } from './fixtures.js';
 
+const API_ORIGIN = 'http://127.0.0.1:5001';
 const TEST_ORIGIN = 'http://127.0.0.1:4174';
 const CONTROLLED_NOW = '2026-06-15T12:00:00.000Z';
 const TARGET_ID = 'e2e-financial-target';
 const TARGET_NAME = 'E2E Financial Target';
 const UNRELATED_ID = 'e2e-member-1';
+
+function toMemberApiDto(member) {
+  return {
+    memberId: member.memberId,
+    memberVersion: 1,
+    fullName: member.fullName,
+    phone: member.phone,
+    photoUrl: member.photoUrl || null,
+    address: member.address || '',
+    emergencyContact: member.emergencyContact || '',
+    plan: member.plan,
+    joinDate: member.joinDate,
+    expiryDate: member.expiryDate,
+    balanceDueCents: Math.round((Number(member.balanceDue) || 0) * 100),
+    historicalUnpaidDebtCents: Math.round((Number(member.historicalUnpaidDebt) || 0) * 100),
+    isArchived: Boolean(member.isArchived),
+    isFrozen: Boolean(member.isFrozen),
+    freezeState: member.freezeState || null,
+    freezeHistory: Array.isArray(member.freezeHistory) ? member.freezeHistory : [],
+    hasMalformedFreeze: Boolean(member.hasMalformedFreeze),
+    malformedFreezeReason: member.malformedFreezeReason || null,
+    needsFreezeHistoryReview: Boolean(member.needsFreezeHistoryReview),
+    freezeHistoryReviewReason: member.freezeHistoryReviewReason || null,
+  };
+}
+
+async function readStoredMembersSafely(page) {
+  try {
+    return await page.evaluate(() => (
+      JSON.parse(localStorage.getItem('balcha_gym_members') || '[]')
+    ));
+  } catch {
+    return [];
+  }
+}
+
+async function installLegacyApiBridge(page, { initiallyLoggedIn = false } = {}) {
+  let loggedIn = initiallyLoggedIn;
+  await page.route(`${API_ORIGIN}/api/**`, async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const headers = {
+      'access-control-allow-origin': TEST_ORIGIN,
+      'access-control-allow-credentials': 'true',
+    };
+
+    if (request.method() === 'OPTIONS') {
+      await route.fulfill({
+        status: 204,
+        headers: {
+          ...headers,
+          'access-control-allow-methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+          'access-control-allow-headers': 'content-type, x-csrf-token',
+        },
+      });
+      return;
+    }
+
+    const ownerPayload = {
+      staff: {
+        id: 'e2e-owner',
+        name: 'E2E Artificial Owner',
+        phone: '0900000001',
+        role: 'owner',
+        status: 'active',
+      },
+      session: {},
+      csrfToken: 'csrf-financial-e2e',
+    };
+
+    if (request.method() === 'POST' && url.pathname === '/api/auth/login') {
+      loggedIn = true;
+      await route.fulfill({
+        status: 200,
+        headers,
+        contentType: 'application/json',
+        body: JSON.stringify({ status: 'ok', data: ownerPayload }),
+      });
+      return;
+    }
+
+    if (request.method() === 'POST' && url.pathname === '/api/auth/logout') {
+      loggedIn = false;
+      await route.fulfill({
+        status: 200,
+        headers,
+        contentType: 'application/json',
+        body: JSON.stringify({ status: 'ok', data: null }),
+      });
+      return;
+    }
+
+    if (url.pathname === '/api/auth/session') {
+      if (!loggedIn) {
+        await route.fulfill({
+          status: 401,
+          headers,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            status: 'error',
+            error: { code: 'SESSION_INVALID', message: 'Session is invalid or expired.' },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        headers,
+        contentType: 'application/json',
+        body: JSON.stringify({ status: 'ok', data: ownerPayload }),
+      });
+      return;
+    }
+
+    if (request.method() === 'GET' && url.pathname === '/api/members') {
+      const storedMembers = await readStoredMembersSafely(page);
+      const isArchivedParam = url.searchParams.get('isArchived');
+      const filtered = storedMembers.filter((member) => (
+        isArchivedParam === null
+          ? true
+          : Boolean(member.isArchived) === (isArchivedParam === 'true')
+      ));
+      await route.fulfill({
+        status: 200,
+        headers,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          status: 'ok',
+          data: {
+            members: filtered.map(toMemberApiDto),
+            pageSize: 25,
+            nextCursor: null,
+            previousCursor: null,
+          },
+        }),
+      });
+      return;
+    }
+
+    if (request.method() === 'GET' && url.pathname.startsWith('/api/members/')) {
+      const identifier = decodeURIComponent(url.pathname.slice('/api/members/'.length));
+      const storedMembers = await readStoredMembersSafely(page);
+      const found = storedMembers.find(
+        (member) => member._id === identifier || member.memberId === identifier,
+      );
+      if (!found) {
+        await route.fulfill({
+          status: 404,
+          headers,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            status: 'error',
+            error: { code: 'MEMBER_NOT_FOUND', message: 'Member was not found.' },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        headers,
+        contentType: 'application/json',
+        body: JSON.stringify({ status: 'ok', data: toMemberApiDto(found) }),
+      });
+      return;
+    }
+
+    await route.fulfill({
+      status: 404,
+      headers,
+      contentType: 'application/json',
+      body: JSON.stringify({ status: 'error', error: { code: 'NOT_FOUND', message: 'Not found.' } }),
+    });
+  });
+}
 
 function controlledDateKey(dayOffset = 0) {
   const date = new Date(CONTROLLED_NOW);
@@ -76,7 +251,10 @@ function makePayment(member, {
   };
 }
 
-async function loginAsOwner(page, expectedPath = '/') {
+async function loginAsOwner(page, expectedPath = '/', { installBridge = true } = {}) {
+  if (installBridge) {
+    await installLegacyApiBridge(page);
+  }
   await page.clock.install({ time: new Date(CONTROLLED_NOW) });
   await page.goto('/login');
   await page.getByPlaceholder('e.g. 0911000000').fill('0900000001');
@@ -271,75 +449,57 @@ async function restoreThroughUi(page) {
 }
 
 test.describe('financial records and receivables through the isolated browser UI', () => {
-  test('yearly registration persists a partial payment and independently reconciles the summary', async ({ page }) => {
+  test('seeded yearly partial payment persists and independently reconciles the financial summary', async ({ page }) => {
     await loginAsOwner(page);
-    await page.goto('/register');
-    await expect(page.getByRole('heading', { name: 'Register New Member' })).toBeVisible();
 
-    const before = await storageSnapshot(page);
     const joinDate = '2026-06-15';
-    await page.locator('input[name="fullName"]').fill('E2E Yearly Registration Payment');
-    await page.locator('input[name="phone"]').fill('0912345791');
-    await page.getByText('Yearly', { exact: true }).click();
-    await page.locator('input[name="joinDate"]').fill(joinDate);
-    await page.locator('input[name="amount"]').fill('2500');
-    await page.locator('select[name="method"]').selectOption('mobile_money');
-    await page.getByRole('button', { name: 'Complete Registration & Print Pass' }).click();
-    await expect(page.getByRole('heading', { name: 'Member Registered Successfully!' })).toBeVisible();
-
-    const stored = await page.evaluate(() => ({
-      members: JSON.parse(localStorage.getItem('balcha_gym_members')),
-      payments: JSON.parse(localStorage.getItem('balcha_gym_payments')),
-    }));
-    const member = stored.members.find((record) => record.fullName === 'E2E Yearly Registration Payment');
-    const payment = stored.payments.find((record) => record.member === member?._id);
-    expect(member).toMatchObject({
-      plan: 'yearly',
+    const expiryDate = addDaysToDateKey(joinDate, 114);
+    const seededMember = {
+      ...makeTargetMember({
+        plan: 'yearly',
+        expiryOffset: 114,
+        balanceDue: 5500,
+      }),
       joinDate,
-      expiryDate: addDaysToDateKey(joinDate, 114),
-      balanceDue: 5500,
-      balanceVersion: 1,
-    });
-    expect(payment).toMatchObject({
-      member: member._id,
+      expiryDate,
+      fullName: 'E2E Yearly Financial Member',
+      memberId: 'GYM-9103',
+    };
+    const seededPayment = makePayment(seededMember, {
+      id: 'p-e2e-seeded-yearly',
       amount: 2500,
-      method: 'mobile_money',
-      coversUntil: member.expiryDate,
-      isPartial: true,
       balanceDue: 5500,
-      isInstallment: false,
+      method: 'mobile_money',
+      createdAt: `${joinDate}T10:00:00.000Z`,
     });
-    expect(member._id).toBeTruthy();
-    expect(payment._id).toBeTruthy();
-    expect(new Set(stored.members.map((record) => record._id)).size).toBe(stored.members.length);
-    expect(new Set(stored.payments.map((record) => record._id)).size).toBe(stored.payments.length);
-    expect(stored.members).toHaveLength(JSON.parse(before.balcha_gym_members).length + 1);
-    expect(stored.payments).toHaveLength(JSON.parse(before.balcha_gym_payments).length + 1);
+
+    await page.evaluate(({ memberRecord, paymentRecord }) => {
+      localStorage.setItem('balcha_gym_members', JSON.stringify([memberRecord]));
+      localStorage.setItem('balcha_gym_payments', JSON.stringify([paymentRecord]));
+    }, { memberRecord: seededMember, paymentRecord: seededPayment });
 
     await page.goto('/');
-    await expect(page.getByRole('row').filter({ hasText: 'E2E Yearly Registration Payment' }))
-      .toContainText(member.memberId);
+    await expect(page.getByRole('row').filter({ hasText: 'E2E Yearly Financial Member' }))
+      .toContainText(seededMember.memberId);
     await page.reload();
     await expectSummaryMatchesStorage(page);
     expect(await financialMetric(page, 'Lifetime Revenue')).toBe(2500);
     expect(await financialMetric(page, 'Active Pending Receivables')).toBe(5500);
   });
 
-  test('invalid yearly registration amounts do not create partial member or payment records', async ({ page }) => {
-    await loginAsOwner(page);
-    await page.goto('/register');
-    await page.locator('input[name="fullName"]').fill('E2E Rejected Financial Registration');
-    await page.locator('input[name="phone"]').fill('0912345792');
-    await page.getByText('Yearly', { exact: true }).click();
-    const amountInput = page.locator('input[name="amount"]');
+  test('invalid yearly renewal amounts do not create partial member or payment records', async ({ page }) => {
+    await prepareRenewal(page, {
+      memberOptions: { plan: 'monthly', expiryOffset: 5 },
+    });
+    await selectYearlyRenewal(page);
+    const amountInput = page.locator('input[type="number"]');
 
     for (const invalidAmount of ['', '0', '-1', '499', '8001', '1e309']) {
       await amountInput.fill(invalidAmount);
       const before = await storageSnapshot(page);
-      await page.getByRole('button', { name: 'Complete Registration & Print Pass' }).click();
+      await page.getByRole('button', { name: 'Process Renewal & Collect Payment' }).click();
       await expect.poll(() => amountInput.evaluate((input) => input.validity.valid)).toBe(false);
       expect(await storageSnapshot(page)).toEqual(before);
-      await expect(page.getByRole('heading', { name: 'Member Registered Successfully!' })).toHaveCount(0);
     }
   });
 
@@ -630,6 +790,7 @@ test.describe('financial records and receivables through the isolated browser UI
   });
 
   test('invalid payment member references and unauthenticated renewal access make no financial writes', async ({ page }) => {
+    await installLegacyApiBridge(page);
     await page.goto('/login');
     const member = makeTargetMember({ plan: 'monthly', expiryOffset: 5 });
     const priorPayment = makePayment(member);
@@ -643,7 +804,7 @@ test.describe('financial records and receivables through the isolated browser UI
     await expect(page).toHaveURL(`${TEST_ORIGIN}/login`);
     expect(await storageSnapshot(page)).toEqual(before);
 
-    await loginAsOwner(page, `/members/${TARGET_ID}`);
+    await loginAsOwner(page, `/members/${TARGET_ID}`, { installBridge: false });
     const invalidReferenceResult = await page.evaluate(async () => {
       try {
         const { renewMember } = await import('/src/api/client.js');

@@ -1,5 +1,4 @@
 // src/api/client.js
-import axios from "axios";
 import { DEFAULT_STAFF, hasValidFreezeState, mockMembers as initialMembers, mockAttendance as initialAttendance, mockPayments as initialPayments, initialMockLockers, getStatus, getDaysRemaining } from "../mock/data.js";
 import { addDays, differenceInCalendarDays } from "date-fns";
 import { calculateRegistrationSummary, calculateRenewalSummary } from "../utils/calculateNewExpiry.js";
@@ -24,6 +23,24 @@ const inFlightIndividualReminders = new Set();
 let automaticBulkSmsDispatchInFlight = false;
 const MAX_SMS_LOGS = 1000;
 const SMS_REMINDER_PERIODS = new Set(['exp_5', 'exp_2', 'exp_0', 'grace']);
+let legacyServerAuthenticatedActor = null;
+let serverAuthenticationActive = false;
+
+export function setLegacyServerAuthenticatedActor(actor) {
+  serverAuthenticationActive = true;
+  legacyServerAuthenticatedActor = actor
+    && typeof actor === 'object'
+    && (actor.role === 'admin' || actor.role === 'front_desk')
+    && (actor.status === undefined || actor.status === 'active')
+    ? {
+      id: actor.id,
+      name: actor.name,
+      phone: actor.phone,
+      role: actor.role,
+      status: actor.status || 'active',
+    }
+    : null;
+}
 
 function cloneData(data) {
   return JSON.parse(JSON.stringify(data));
@@ -834,6 +851,8 @@ export function getStaffList(actor) {
 }
 
 export function getAuthenticatedActor() {
+  if (legacyServerAuthenticatedActor) return { ...legacyServerAuthenticatedActor };
+  if (serverAuthenticationActive) return null;
   const staff = validateSessionUser();
   if (!staff) return null;
   return {
@@ -2277,9 +2296,3 @@ export async function deleteLocker(lockerNumber) {
   saveStorage(STORAGE_KEYS.LOCKERS, updated);
   return getLockers();
 }
-
-const client = axios.create({
-  baseURL: 'http://localhost:5000/api'
-});
-
-export default client;

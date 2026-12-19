@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useAuth } from '../context/authContext';
@@ -12,14 +12,21 @@ export default function Login() {
   const [password, setPassword] = useState('');
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
+  const loginInFlightRef = useRef(false);
 
-  const { login } = useAuth();
+  const { user, initializing, login } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
 
   const from = location.state?.from?.pathname || '/';
 
-  function handleSubmit(e) {
+  useEffect(() => {
+    if (!initializing && user) {
+      navigate(from, { replace: true });
+    }
+  }, [from, initializing, navigate, user]);
+
+  async function handleSubmit(e) {
     e.preventDefault();
     setError(null);
 
@@ -27,15 +34,18 @@ export default function Login() {
       setError(t('auth.invalidCreds'));
       return;
     }
+    if (loginInFlightRef.current) return;
 
+    loginInFlightRef.current = true;
     setLoading(true);
 
     try {
-      login(phone, password);
+      await login(phone, password);
       navigate(from, { replace: true });
     } catch (err) {
       setError(err.message);
     } finally {
+      loginInFlightRef.current = false;
       setLoading(false);
     }
   }

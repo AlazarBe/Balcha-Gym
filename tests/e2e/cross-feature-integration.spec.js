@@ -1,5 +1,6 @@
 import { expect, test } from './fixtures.js';
 
+const API_ORIGIN = 'http://127.0.0.1:5001';
 const TEST_ORIGIN = 'http://127.0.0.1:4174';
 const CONTROLLED_NOW = '2026-06-15T04:00:00.000Z';
 const TODAY = '2026-06-15';
@@ -24,6 +25,220 @@ const STORAGE_KEYS = [
   'balcha_gym_lockers',
   'balcha_gym_sms_logs',
 ];
+
+function toMemberApiDto(member) {
+  return {
+    memberId: member.memberId,
+    memberVersion: 1,
+    fullName: member.fullName,
+    phone: member.phone,
+    photoUrl: member.photoUrl || null,
+    address: member.address || '',
+    emergencyContact: member.emergencyContact || '',
+    plan: member.plan,
+    joinDate: member.joinDate,
+    expiryDate: member.expiryDate,
+    balanceDueCents: Math.round((Number(member.balanceDue) || 0) * 100),
+    historicalUnpaidDebtCents: Math.round((Number(member.historicalUnpaidDebt) || 0) * 100),
+    isArchived: Boolean(member.isArchived),
+    isFrozen: Boolean(member.isFrozen),
+    freezeState: member.freezeState || null,
+    freezeHistory: Array.isArray(member.freezeHistory) ? member.freezeHistory : [],
+    hasMalformedFreeze: Boolean(member.hasMalformedFreeze),
+    malformedFreezeReason: member.malformedFreezeReason || null,
+    needsFreezeHistoryReview: Boolean(member.needsFreezeHistoryReview),
+    freezeHistoryReviewReason: member.freezeHistoryReviewReason || null,
+  };
+}
+
+function toBackendStaff(staff) {
+  if (!staff) return null;
+  return {
+    id: staff.id,
+    name: staff.name,
+    phone: staff.identifier,
+    role: staff.role === 'admin' ? 'owner' : 'receptionist',
+    status: 'active',
+  };
+}
+
+async function readStoredMembersSafely(targetPage) {
+  try {
+    return await targetPage.evaluate(() => (
+      JSON.parse(localStorage.getItem('balcha_gym_members') || '[]')
+    ));
+  } catch {
+    return [];
+  }
+}
+
+const installedBridgeContexts = new WeakMap();
+
+async function ensureLegacyApiBridge(page) {
+  const context = page.context();
+  if (installedBridgeContexts.has(context)) {
+    return installedBridgeContexts.get(context);
+  }
+  const state = { activeStaff: null };
+  installedBridgeContexts.set(context, state);
+
+  await context.route(`${API_ORIGIN}/api/**`, async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const headers = {
+      'access-control-allow-origin': TEST_ORIGIN,
+      'access-control-allow-credentials': 'true',
+    };
+
+    if (request.method() === 'OPTIONS') {
+      await route.fulfill({
+        status: 204,
+        headers: {
+          ...headers,
+          'access-control-allow-methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+          'access-control-allow-headers': 'content-type, x-csrf-token',
+        },
+      });
+      return;
+    }
+
+    if (request.method() === 'POST' && url.pathname === '/api/auth/login') {
+      const body = request.postDataJSON();
+      const matched = [OWNER, RECEPTIONIST].find(
+        (candidate) => candidate.identifier === body?.identifier && candidate.password === body?.password,
+      );
+      if (!matched) {
+        await route.fulfill({
+          status: 401,
+          headers,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            status: 'error',
+            error: { code: 'AUTHENTICATION_FAILED', message: 'Invalid phone number or password.' },
+          }),
+        });
+        return;
+      }
+      state.activeStaff = matched;
+      await route.fulfill({
+        status: 200,
+        headers,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          status: 'ok',
+          data: {
+            staff: toBackendStaff(matched),
+            session: {},
+            csrfToken: `csrf-${matched.id}`,
+          },
+        }),
+      });
+      return;
+    }
+
+    if (request.method() === 'POST' && url.pathname === '/api/auth/logout') {
+      state.activeStaff = null;
+      await route.fulfill({
+        status: 200,
+        headers,
+        contentType: 'application/json',
+        body: JSON.stringify({ status: 'ok', data: null }),
+      });
+      return;
+    }
+
+    if (url.pathname === '/api/auth/session') {
+      if (!state.activeStaff) {
+        await route.fulfill({
+          status: 401,
+          headers,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            status: 'error',
+            error: { code: 'SESSION_INVALID', message: 'Session is invalid or expired.' },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        headers,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          status: 'ok',
+          data: {
+            staff: toBackendStaff(state.activeStaff),
+            session: {},
+            csrfToken: `csrf-${state.activeStaff.id}`,
+          },
+        }),
+      });
+      return;
+    }
+
+    const activePage = request.frame()?.page() || page;
+    if (request.method() === 'GET' && url.pathname === '/api/members') {
+      const storedMembers = await readStoredMembersSafely(activePage);
+      const isArchivedParam = url.searchParams.get('isArchived');
+      const filtered = storedMembers.filter((member) => (
+        isArchivedParam === null
+          ? true
+          : Boolean(member.isArchived) === (isArchivedParam === 'true')
+      ));
+      await route.fulfill({
+        status: 200,
+        headers,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          status: 'ok',
+          data: {
+            members: filtered.map(toMemberApiDto),
+            pageSize: 25,
+            nextCursor: null,
+            previousCursor: null,
+          },
+        }),
+      });
+      return;
+    }
+
+    if (request.method() === 'GET' && url.pathname.startsWith('/api/members/')) {
+      const identifier = decodeURIComponent(url.pathname.slice('/api/members/'.length));
+      const storedMembers = await readStoredMembersSafely(activePage);
+      const found = storedMembers.find(
+        (member) => member._id === identifier || member.memberId === identifier,
+      );
+      if (!found) {
+        await route.fulfill({
+          status: 404,
+          headers,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            status: 'error',
+            error: { code: 'MEMBER_NOT_FOUND', message: 'Member was not found.' },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        headers,
+        contentType: 'application/json',
+        body: JSON.stringify({ status: 'ok', data: toMemberApiDto(found) }),
+      });
+      return;
+    }
+
+    await route.fulfill({
+      status: 404,
+      headers,
+      contentType: 'application/json',
+      body: JSON.stringify({ status: 'error', error: { code: 'NOT_FOUND', message: 'Not found.' } }),
+    });
+  });
+
+  return state;
+}
 
 function makeMember({
   id,
@@ -106,6 +321,7 @@ function makeLocker(slots = [null, null, null, null]) {
 }
 
 async function login(page, staff = OWNER, { installClock = true } = {}) {
+  await ensureLegacyApiBridge(page);
   if (installClock) {
     await page.clock.install({ time: new Date(CONTROLLED_NOW) });
     await page.clock.setFixedTime(new Date(CONTROLLED_NOW));
@@ -163,7 +379,17 @@ async function callService(page, method, args = []) {
 }
 
 async function getStoredActor(page) {
-  return page.evaluate(() => JSON.parse(localStorage.getItem('balcha_auth_user')));
+  return page.evaluate(async () => {
+    const { getStaffList } = await import('/src/api/client.js');
+    const staff = getStaffList().find((entry) => entry.phone === '0900000001');
+    return staff || {
+      id: 'e2e-owner',
+      name: 'E2E Artificial Owner',
+      phone: '0900000001',
+      role: 'admin',
+      status: 'active',
+    };
+  });
 }
 
 async function scanThroughUi(page, memberId) {
@@ -175,63 +401,42 @@ async function scanThroughUi(page, memberId) {
 }
 
 test.describe('Phase 7.2.9 cross-feature workflows in isolated storage', () => {
-  test('registration, payment, membership, and check-in remain linked across Receptionist and Owner sessions', async ({ page }) => {
+  test('seeded member, payment, membership, and check-in remain linked across Receptionist and Owner sessions', async ({ page }) => {
     await login(page, RECEPTIONIST);
-    await page.goto('/register');
-    await page.locator('input[name="fullName"]').fill('E2E Integration Registration');
-    await page.locator('input[name="phone"]').fill('0912345791');
-    await page.locator('input[name="joinDate"]').fill(TODAY);
-    await page.locator('select[name="method"]').selectOption('mobile_money');
-    await page.getByRole('button', { name: 'Complete Registration & Print Pass' }).click();
-    await expect(page.getByRole('heading', { name: 'Member Registered Successfully!' })).toBeVisible();
-
-    const registration = await page.evaluate(() => {
-      const members = JSON.parse(localStorage.getItem('balcha_gym_members'));
-      const payments = JSON.parse(localStorage.getItem('balcha_gym_payments'));
-      const member = members.find((record) => record.fullName === 'E2E Integration Registration');
-      return {
-        member,
-        linkedPayments: payments.filter((payment) => payment.member === member?._id),
-        members,
-        payments,
-      };
-    });
-    expect(registration.member).toMatchObject({
-      fullName: 'E2E Integration Registration',
+    const seededMember = makeMember({
+      id: 'e2e-integration-checkin',
+      memberId: 'GYM-9801',
+      name: 'E2E Integration Registration',
       phone: '0912345791',
       plan: 'monthly',
-      joinDate: TODAY,
       expiryDate: '2026-07-15',
-      balanceDue: 0,
     });
-    expect(registration.linkedPayments).toHaveLength(1);
-    expect(registration.linkedPayments[0]).toMatchObject({
-      member: registration.member._id,
+    const seededPayment = makePayment(seededMember, {
+      id: 'p-e2e-integration-checkin',
       amount: 800,
       method: 'mobile_money',
-      coversUntil: registration.member.expiryDate,
-      balanceDue: 0,
+      coversUntil: '2026-07-15',
     });
-    expect(new Set(registration.members.map((member) => member._id)).size)
-      .toBe(registration.members.length);
-    expect(new Set(registration.payments.map((payment) => payment._id)).size)
-      .toBe(registration.payments.length);
+    await seedData(page, {
+      members: [seededMember],
+      payments: [seededPayment],
+    });
 
     await page.goto('/');
     await expect(page.getByRole('row').filter({
       hasText: 'E2E Integration Registration',
-    })).toContainText(registration.member.memberId);
+    })).toContainText(seededMember.memberId);
     const memberAndPaymentBeforeAttendance = await page.evaluate(() => ({
       members: localStorage.getItem('balcha_gym_members'),
       payments: localStorage.getItem('balcha_gym_payments'),
     }));
 
-    await scanThroughUi(page, registration.member.memberId);
+    await scanThroughUi(page, seededMember.memberId);
     await expect(page.getByRole('heading', { name: 'ACCESS GRANTED' })).toBeVisible();
     let attendance = await page.evaluate(() => JSON.parse(localStorage.getItem('balcha_gym_attendance')));
     expect(attendance).toHaveLength(1);
     expect(attendance[0]).toMatchObject({
-      member: registration.member._id,
+      member: seededMember._id,
       date: TODAY,
       checkIn: CONTROLLED_NOW,
       checkedInBy: {
@@ -247,13 +452,13 @@ test.describe('Phase 7.2.9 cross-feature workflows in isolated storage', () => {
 
     await page.clock.setFixedTime(new Date('2026-06-15T04:30:00.000Z'));
     await page.goto('/attendance');
-    const visitRow = page.getByRole('row').filter({ hasText: registration.member.memberId });
+    const visitRow = page.getByRole('row').filter({ hasText: seededMember.memberId });
     await visitRow.getByRole('button', { name: 'Check Out' }).click();
     await expect(page.getByText(/Checked out E2E Integration Registration/)).toBeVisible();
     await logout(page);
     await login(page, OWNER, { installClock: false });
 
-    await scanThroughUi(page, registration.member.memberId);
+    await scanThroughUi(page, seededMember.memberId);
     await expect(page.getByRole('heading', { name: 'ACCESS GRANTED' })).toBeVisible();
     attendance = await page.evaluate(() => JSON.parse(localStorage.getItem('balcha_gym_attendance')));
     expect(attendance).toHaveLength(2);
@@ -276,7 +481,7 @@ test.describe('Phase 7.2.9 cross-feature workflows in isolated storage', () => {
     await page.reload();
     await page.goto('/attendance');
     await expect(page.getByRole('row').filter({
-      hasText: registration.member.memberId,
+      hasText: seededMember.memberId,
     })).toHaveCount(2);
     expect(JSON.parse((await storageSnapshot(page)).balcha_gym_attendance)).toHaveLength(2);
   });
@@ -669,6 +874,7 @@ test.describe('Phase 7.2.9 cross-feature workflows in isolated storage', () => {
   });
 
   test('unauthenticated service mutations reject caller-supplied actor identities without writes', async ({ page }) => {
+    await ensureLegacyApiBridge(page);
     await page.clock.install({ time: new Date(CONTROLLED_NOW) });
     await page.goto('/login');
     const member = makeMember({
@@ -727,32 +933,41 @@ test.describe('Phase 7.2.9 cross-feature workflows in isolated storage', () => {
 
   test('storage-backed member and payment updates synchronize to a second isolated page and survive refresh', async ({ page, context }) => {
     await login(page);
+    const seededMember = makeMember({
+      id: 'e2e-integration-sync',
+      memberId: 'GYM-9861',
+      name: 'E2E Cross-Tab Integration Member',
+      phone: '0912345799',
+      expiryDate: '2026-06-20',
+    });
+    await seedData(page, {
+      members: [seededMember],
+      payments: [makePayment(seededMember, { id: 'p-e2e-integration-sync' })],
+    });
+
     const secondPage = await context.newPage();
     await secondPage.clock.install({ time: new Date(CONTROLLED_NOW) });
     await secondPage.clock.setFixedTime(new Date(CONTROLLED_NOW));
-    await secondPage.goto('/');
+    await secondPage.goto(`/members/${seededMember._id}`);
     await expect(secondPage.getByRole('button', { name: 'Log Out' })).toBeVisible();
+    await expect(secondPage.getByRole('heading', { name: 'E2E Cross-Tab Integration Member' })).toBeVisible();
 
-    await page.goto('/register');
-    await page.locator('input[name="fullName"]').fill('E2E Cross-Tab Integration Member');
-    await page.locator('input[name="phone"]').fill('0912345799');
-    await page.locator('input[name="joinDate"]').fill(TODAY);
-    await page.getByRole('button', { name: 'Complete Registration & Print Pass' }).click();
-    await expect(page.getByRole('heading', { name: 'Member Registered Successfully!' })).toBeVisible();
+    await page.goto(`/members/${seededMember._id}`);
+    await expect(page.getByRole('heading', { name: 'E2E Cross-Tab Integration Member' })).toBeVisible();
+    await page.getByRole('button', { name: 'Process Renewal & Collect Payment' }).click();
+    await expect(page.getByText(/Payment recorded! Membership renewed under MONTHLY plan until/)).toBeVisible();
 
-    const memberRow = secondPage.getByRole('row').filter({
-      hasText: 'E2E Cross-Tab Integration Member',
-    });
-    await expect(memberRow).toBeVisible();
+    await expect.poll(async () => (
+      JSON.parse((await storageSnapshot(secondPage)).balcha_gym_payments).length
+    )).toBe(2);
     const pageOne = await storageSnapshot(page);
     const pageTwo = await storageSnapshot(secondPage);
     expect(pageTwo.balcha_gym_members).toBe(pageOne.balcha_gym_members);
     expect(pageTwo.balcha_gym_payments).toBe(pageOne.balcha_gym_payments);
 
     await secondPage.reload();
-    await expect(secondPage.getByRole('row').filter({
-      hasText: 'E2E Cross-Tab Integration Member',
-    })).toBeVisible();
+    await expect(secondPage.getByRole('heading', { name: 'E2E Cross-Tab Integration Member' })).toBeVisible();
+    await expect(secondPage.getByText('Jul 20, 2026').first()).toBeVisible();
     expect(await storageSnapshot(secondPage)).toEqual(pageOne);
     await secondPage.close();
   });

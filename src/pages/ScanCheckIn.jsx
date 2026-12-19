@@ -2,7 +2,10 @@ import { createElement, useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { Html5QrcodeScanner } from 'html5-qrcode';
-import { scanMember } from '../api/client';
+import {
+  checkInMemberServer,
+  memberAttendanceMutationErrorKey,
+} from '../api/memberMutationService';
 import { useAuth } from '../context/authContext';
 import StatusBadge from '../components/StatusBadge';
 import { formatLocalDate } from '../utils/dateUtils';
@@ -82,6 +85,8 @@ export default function ScanCheckIn() {
   const [forceAllowHours, setForceAllowHours] = useState(false);
 
   const scannerRef = useRef(null);
+  const checkInGenerationRef = useRef(0);
+  const checkInInFlightRef = useRef(false);
   const effectiveBypass = Boolean(isOwner && forceAllowHours);
   const forceAllowRef = useRef(effectiveBypass);
 
@@ -90,20 +95,23 @@ export default function ScanCheckIn() {
   }, [effectiveBypass]);
 
   const handleLookup = useCallback(async (id) => {
-    if (!id || !id.trim()) return;
+    if (!id || !id.trim() || checkInInFlightRef.current) return;
+    const generation = ++checkInGenerationRef.current;
+    checkInInFlightRef.current = true;
     setLoading(true);
     setError(null);
     try {
-      const res = await scanMember(id.trim(), {
-        forceAllow: forceAllowRef.current,
+      const res = await checkInMemberServer(id.trim(), {
+        bypassOperatingHours: forceAllowRef.current,
       });
+      if (generation !== checkInGenerationRef.current) return;
       setResult(res);
 
       setRecentScans((prev) => [
         {
           id: generateUniqueId('scan-', prev, 'id'),
           member: res.member,
-          time: new Date(),
+          time: res.attendance?.checkInAt || null,
           status: res.member.status,
           blocked: res.blocked,
           duplicateScan: res.duplicateScan,
@@ -111,10 +119,14 @@ export default function ScanCheckIn() {
         ...prev.slice(0, 7),
       ]);
     } catch (err) {
-      setError(err.message || t('scan.notFound'));
+      if (generation !== checkInGenerationRef.current) return;
+      setError(t(memberAttendanceMutationErrorKey(err)));
       setResult(null);
     } finally {
-      setLoading(false);
+      if (generation === checkInGenerationRef.current) {
+        checkInInFlightRef.current = false;
+        setLoading(false);
+      }
     }
   }, [t]);
 
@@ -148,6 +160,8 @@ export default function ScanCheckIn() {
       scannerRef.current = scanner;
 
       return () => {
+        checkInGenerationRef.current += 1;
+        checkInInFlightRef.current = false;
         scanner.clear().catch((e) => console.log('Scanner cleanup:', e));
       };
     } catch (e) {
@@ -349,7 +363,7 @@ export default function ScanCheckIn() {
                   <div>
                     ⚠️ ALREADY SCANNED TODAY AT{' '}
                     <span className="font-mono underline">
-                      {new Date(result.attendance.checkIn).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                      {new Date(result.attendance.checkInAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
                     </span>
                     {result.duplicateActiveCheckIn
                       ? ' (Member is still checked in — duplicate active check-in prevented).'
@@ -360,11 +374,17 @@ export default function ScanCheckIn() {
 
               {/* Member Profile Snapshot */}
               <div className="flex flex-col sm:flex-row items-center sm:items-start gap-5 pb-5 border-b border-gym-border">
-                <img
-                  src={result.member.photoUrl}
-                  alt={result.member.fullName}
-                  className="w-24 h-24 sm:w-28 sm:h-28 rounded-2xl object-cover border-2 border-gym-border shadow-md shrink-0"
-                />
+                {result.member.photoUrl ? (
+                  <img
+                    src={result.member.photoUrl}
+                    alt={result.member.fullName}
+                    className="w-24 h-24 sm:w-28 sm:h-28 rounded-2xl object-cover border-2 border-gym-border shadow-md shrink-0"
+                  />
+                ) : (
+                  <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-2xl border-2 border-gym-border bg-gym-surface flex items-center justify-center text-gym-muted text-2xl font-black shrink-0">
+                    {result.member.fullName.charAt(0).toUpperCase()}
+                  </div>
+                )}
 
                 <div className="flex-1 text-center sm:text-left min-w-0">
                   <h3 className="text-xl sm:text-2xl font-black text-gym-text truncate">
@@ -373,20 +393,11 @@ export default function ScanCheckIn() {
                   <div className="font-mono text-sm font-bold text-amber-600 dark:text-amber-400 tracking-wider my-1">
                     {result.member.memberId}
                   </div>
-                  <div className="text-xs text-gym-muted">
-                    Phone: <span className="text-gym-text font-semibold">{result.member.phone}</span>
-                  </div>
-
                   <div className="mt-3 flex flex-wrap items-center justify-center sm:justify-start gap-2">
                     <StatusBadge status={result.member.status} size="md" />
                     <span className="px-2.5 py-1 rounded-full bg-gym-surface border border-gym-border text-xs font-bold uppercase text-gym-text">
                       {result.member.plan} Pass
                     </span>
-                    {result.member.locker && (
-                      <span className="px-2.5 py-1 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-xs font-black text-cyan-600 dark:text-cyan-400 font-mono flex items-center gap-1">
-                        👟 {result.member.locker.slotLabel}
-                      </span>
-                    )}
                   </div>
                 </div>
               </div>
@@ -397,13 +408,6 @@ export default function ScanCheckIn() {
                   <span className="text-[10px] uppercase font-bold text-gym-muted block">Expiry Date</span>
                   <div className="text-sm font-extrabold text-gym-text mt-0.5">
                     {formatLocalDate(result.member.expiryDate, 'MMM d, yyyy')}
-                  </div>
-                  <div className="text-[11px] text-gym-dim mt-0.5">
-                    {result.member.daysLeft === null || result.member.daysLeft === undefined
-                      ? 'Unavailable'
-                      : result.member.daysLeft >= 0
-                        ? `${result.member.daysLeft} days left`
-                        : `${Math.abs(result.member.daysLeft)} days overdue`}
                   </div>
                 </div>
 
@@ -417,8 +421,8 @@ export default function ScanCheckIn() {
                   >
                     {result.blocked
                       ? 'Entry Denied'
-                      : result.attendance?.checkIn
-                        ? format(new Date(result.attendance.checkIn), 'h:mm:ss a')
+                      : result.attendance?.checkInAt
+                        ? format(new Date(result.attendance.checkInAt), 'h:mm:ss a')
                         : 'Not Logged'}
                   </div>
                   <div className="text-[11px] text-gym-dim mt-0.5">
@@ -489,18 +493,24 @@ export default function ScanCheckIn() {
                     className="flex items-center justify-between px-3 py-2 rounded-xl bg-gym-surface border border-gym-border text-xs"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
-                      <img
-                        src={s.member.photoUrl}
-                        alt=""
-                        className="w-6 h-6 rounded-full object-cover shrink-0"
-                      />
+                      {s.member.photoUrl ? (
+                        <img
+                          src={s.member.photoUrl}
+                          alt=""
+                          className="w-6 h-6 rounded-full object-cover shrink-0"
+                        />
+                      ) : (
+                        <div className="w-6 h-6 rounded-full bg-gym-surface border border-gym-border flex items-center justify-center text-[9px] font-black shrink-0">
+                          {s.member.fullName.charAt(0).toUpperCase()}
+                        </div>
+                      )}
                       <span className="font-bold text-gym-text truncate">{s.member.fullName}</span>
                       <span className="font-mono text-xs text-amber-600 dark:text-amber-400 font-bold shrink-0">{s.member.memberId}</span>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <StatusBadge status={s.status} size="sm" showIcon={false} />
                       <span className="text-[10px] font-mono text-gym-dim">
-                        {format(s.time, 'h:mm:ss a')}
+                        {s.time ? format(new Date(s.time), 'h:mm:ss a') : 'Blocked'}
                       </span>
                     </div>
                   </div>

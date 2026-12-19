@@ -84,6 +84,171 @@
     "loadingMembers": "Loading members...",
     "noMembersFound": "No members found matching the selected filter."
   },
+  "memberRead": {
+    "sourceNotice": "Member records below are loaded from the server. Dashboard metrics and legacy actions remain local.",
+    "searchPlaceholder": "Search Member ID or phone prefix",
+    "retry": "Retry",
+    "noMatchingMembersPage": "No matching Members on this page. Load more to continue.",
+    "statusFilterPaginationNote": "Status filters apply to pages loaded so far. Load more to continue searching.",
+    "loadMore": "Load more Members",
+    "loadingMore": "Loading Members...",
+    "listUnavailable": "Member records could not be loaded from the server.",
+    "legacySmsUnavailable": "The legacy local Member record is unavailable. SMS remains a separate local workflow.",
+    "serverTitle": "Server-backed Member record",
+    "serverDescription": "Read-only summary from the authenticated Member API. Contact changes are saved separately.",
+    "name": "Name",
+    "memberId": "Member ID",
+    "phone": "Phone",
+    "plan": "Plan",
+    "joined": "Joined",
+    "expires": "Expires",
+    "emergencyContact": "Emergency contact",
+    "balanceDue": "Balance due",
+    "notProvided": "Not provided",
+    "legacyMemberUnavailable": "The matching local Member record is unavailable.",
+    "legacySupplementaryUnavailable": "Some existing payment, attendance, or locker details could not be loaded from local data.",
+    "loadingProfile": "Loading Member profile...",
+    "returnToList": "Return to Member list",
+    "legacyProfileUnavailable": "The server Member record loaded successfully. The matching legacy local record is unavailable. Server-backed payment and attendance histories remain available, but local-only Member details, mutations, and locker information are not shown.",
+    "legacyWorkflowNotice": "Contact edits, payment history, and attendance history are server-backed. Remaining legacy Member details, other mutation buttons, and locker information below still use local data and are not synchronized.",
+    "legacySectionTitle": "Legacy local Member data and workflows",
+    "errors": {
+      "notFound": "This Member was not found or is not available to your account.",
+      "sessionExpired": "Your session has expired. Sign in again to continue.",
+      "searchFormat": "Search using a Member ID prefix (GYM-) or phone-number prefix.",
+      "network": "Unable to reach the server. Check your connection and try again.",
+      "generic": "Unable to load Member records. Please try again."
+    }
+  },
+  "memberPaymentHistory": {
+    "loading": "Loading server payment history...",
+    "retry": "Retry",
+    "type": "Type",
+    "balanceDue": "Balance due",
+    "priorDebt": "Prior debt preserved",
+    "installment": "Installment",
+    "partial": "Partial",
+    "full": "Full",
+    "errors": {
+      "sessionExpired": "Your session expired. Sign in again to continue.",
+      "notFound": "This Member is no longer available.",
+      "network": "Unable to load payment history. Check your connection and retry.",
+      "generic": "Server payment history could not be loaded. Retry to try again."
+    }
+  },
+  "memberAttendanceHistory": {
+    "loading": "Loading server attendance history...",
+    "retry": "Retry",
+    "addisTime": "Times shown in Addis Ababa time",
+    "errors": {
+      "sessionExpired": "Your session expired. Sign in again to continue.",
+      "notFound": "This Member is no longer available.",
+      "network": "Unable to load attendance history. Check your connection and retry.",
+      "generic": "Server attendance history could not be loaded. Retry to try again."
+    }
+  },
+  "memberAttendanceMutation": {
+    "errors": {
+      "sessionExpired": "Your session expired. Sign in again to continue.",
+      "csrf": "The security session changed. Sign in again and retry.",
+      "forbidden": "Only an authorized Owner or Receptionist can perform this attendance operation.",
+      "notFound": "The Member or attendance visit was not found.",
+      "validation": "The attendance request is invalid. Review the Member or visit and try again.",
+      "conflict": "An identical or newer attendance operation is already in progress or completed.",
+      "uncertain": "Unable to confirm the server result. Do not repeat the operation until the attendance state is refreshed.",
+      "generic": "The attendance operation could not be confirmed. Refresh attendance before retrying."
+    }
+  },
+  "memberContact": {
+    "edit": "Edit Contact",
+    "photoUrlLabel": "Photo URL",
+    "photoUrlHelp": "Use an HTTP(S) image URL. Base64 images cannot be saved here.",
+    "saving": "Saving...",
+    "save": "Save Changes",
+    "saved": "Contact details were confirmed by the server. Legacy local details remain unchanged.",
+    "errors": {
+      "photoUrl": "Enter an HTTP(S) photo URL; base64 image data is not supported.",
+      "sessionExpired": "Your session expired. Sign in again to continue.",
+      "notFound": "This Member is no longer available.",
+      "phoneConflict": "That phone number is already assigned to another Member.",
+      "concurrentUpdate": "This Member changed elsewhere. Reload the profile and try again.",
+      "validation": "Check the contact details and try again.",
+      "network": "Unable to reach the server. Your saved contact details were not changed.",
+      "generic": "Contact details could not be saved. Your saved profile was not changed."
+    }
+  },
+  "memberFreeze": {
+    "frozen": "The freeze was confirmed by the server.",
+    "unfrozen": "The unfreeze was confirmed by the server.",
+    "recoveryUnavailable": "Malformed freeze recovery is not available in this workflow. No local changes were made.",
+    "errors": {
+      "sessionExpired": "Your session expired. Sign in again to continue.",
+      "csrf": "Your security token could not be verified. Reload or sign in again.",
+      "forbidden": "You are not authorized to change this Member's freeze status.",
+      "notFound": "This Member is no longer available.",
+      "validation": "Check the freeze details and try again.",
+      "conflict": "This Member's freeze status changed. Reload the profile and try again.",
+      "network": "Unable to reach the server. No local freeze change was made.",
+      "inProgress": "A freeze update for this Member is already in progress.",
+      "generic": "The freeze status could not be confirmed by the server."
+    }
+  },
+  "memberArchive": {
+    "archived": "The Member archive was confirmed by the server.",
+    "restored": "The Member restore was confirmed. The server-preserved expiry and archive history are unchanged.",
+    "errors": {
+      "sessionExpired": "Your session expired. Sign in again to continue.",
+      "csrf": "Your security token could not be verified. Reload or sign in again.",
+      "forbidden": "Only an Owner can archive or restore Members.",
+      "notFound": "This Member is no longer available.",
+      "validation": "Check the archive details and try again.",
+      "conflict": "This Member's archive status changed. Reload the profile before trying again.",
+      "uncertain": "The server could not confirm the result. Reload the Member before retrying.",
+      "inProgress": "An archive update for this Member is already in progress.",
+      "generic": "The Member archive status could not be confirmed by the server."
+    }
+  },
+  "memberRenewal": {
+    "startNewAttempt": "Start New Renewal",
+    "errors": {
+      "sessionExpired": "Your session expired. Sign in again to continue.",
+      "csrf": "Your security token could not be verified. Reload or sign in again.",
+      "forbidden": "You are not authorized to renew Members.",
+      "ineligible": "This Member is not eligible for renewal.",
+      "concurrent": "This Member changed elsewhere. Reload and try again.",
+      "idempotencyConflict": "This renewal key already belongs to a different request.",
+      "network": "Unable to reach the server. Retry safely with the same renewal details.",
+      "serviceUnavailable": "Renewal service is temporarily unavailable. Retry safely.",
+      "validation": "Check the renewal details and try again.",
+      "uncertain": "The renewal result could not be confirmed safely. Retry the same attempt.",
+      "newAttemptRequired": "Renewal details changed. Start a new renewal attempt.",
+      "generic": "Renewal could not be completed."
+    }
+  },
+  "memberRegister": {
+    "serverNotice": "New registrations are saved to the server. Legacy local-only financial summaries and check-in scanning do not yet read new server registrations.",
+    "serverSavedNotice": "Saved on the server. Legacy local-only financial summaries and check-in scanning do not yet include this record.",
+    "photoUrlLabel": "Photo URL (Optional)",
+    "photoUrlPlaceholder": "https://example.com/member-photo.jpg",
+    "photoUrlHelp": "Enter an HTTP(S) image URL or leave blank. Base64 image data is not supported.",
+    "clearPhoto": "Clear Photo URL",
+    "startNewAttempt": "Start New Registration Attempt",
+    "errors": {
+      "photoUrl": "Enter a valid HTTP(S) photo URL up to 2,048 characters; base64 image data is not supported.",
+      "phone": "Please enter a valid Ethiopian mobile number (e.g. 0911111111 or +251911111111).",
+      "amount": "Enter a valid ETB amount with at most two decimal places within the selected plan rules.",
+      "sessionExpired": "Your session expired. Sign in again to continue.",
+      "csrf": "Your security token could not be verified. Reload or sign in again and retry.",
+      "forbidden": "You are not authorized to register Members.",
+      "phoneConflict": "A Member with this phone number is already registered.",
+      "idempotencyConflict": "This submission key already belongs to a different registration request. Update a field or start a new attempt before submitting again.",
+      "registrationChanged": "The registration details changed after this attempt started. Start a new registration attempt before submitting.",
+      "validation": "Check the registration details and try again.",
+      "network": "Unable to reach the server. You can retry with the same details safely.",
+      "serviceUnavailable": "Registration service is temporarily unavailable. You can retry with the same details safely.",
+      "generic": "Member registration could not be completed. Please try again."
+    }
+  },
   "attendance": {
     "title": "Daily Attendance Log",
     "subtitle": "Track real-time member workouts, peak times, and check-out logs.",

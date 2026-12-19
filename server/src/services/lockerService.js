@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import mongoose from 'mongoose';
 import {
   Locker,
@@ -15,8 +15,35 @@ import {
   unresolvedMemberAnomaly,
 } from './lockerAnomalyReviewService.js';
 import { isValidDateOnly, toAddisDateKey } from '../utils/addisDate.js';
+import { canonicalizeJson } from '../utils/canonicalJson.js';
 
 const LOCKER_CAPACITY = 4;
+const DEFAULT_LOCKER_PAGE_SIZE = 25;
+const MAX_LOCKER_PAGE_SIZE = 100;
+const MAX_LOCKER_NUMBER = Number.MAX_SAFE_INTEGER;
+const MAX_LOCKER_NUMBER_BIGINT = BigInt(MAX_LOCKER_NUMBER);
+const MAX_LOCKER_NUMBER_TEXT = String(MAX_LOCKER_NUMBER);
+const LOCKER_READ_CURSOR_VERSION = 1;
+const MEMBER_IDENTIFIER_REGEX = /^(?:GYM-\d{4,}|[a-f\d]{24})$/i;
+const VALID_LOCKER_NUMBER_FILTER = {
+  number: {
+    $type: 'number',
+    $gt: 0,
+    $lte: MAX_LOCKER_NUMBER,
+  },
+  $expr: {
+    $cond: [
+      { $isNumber: '$number' },
+      { $eq: ['$number', { $trunc: '$number' }] },
+      false,
+    ],
+  },
+};
+const PRESERVE_BSON_OPTIONS = {
+  promoteValues: false,
+  promoteLongs: false,
+  bsonRegExp: true,
+};
 const FREEZE_REVIEW_REASON = 'Malformed freeze history was preserved during archive; Owner review is required.';
 
 export class LockerServiceError extends Error {
@@ -57,6 +84,329 @@ function requireSlotNumber(value) {
     throw serviceError('INVALID_INPUT', 'Slot number must be an integer from 1 to 4.');
   }
   return value;
+}
+
+function validateReadInput(input, allowedFields, label) {
+  if (
+    !input
+    || typeof input !== 'object'
+    || Array.isArray(input)
+    || Object.keys(input).some((field) => !allowedFields.has(field))
+  ) {
+    throw serviceError('INVALID_INPUT', `${label} is invalid.`);
+  }
+  if (typeof input.actorSessionToken !== 'string' || input.actorSessionToken.length === 0) {
+    throw serviceError('INVALID_INPUT', 'Authenticated session token is required.');
+  }
+  return input;
+}
+
+function pageSize(value) {
+  const result = value === undefined ? DEFAULT_LOCKER_PAGE_SIZE : value;
+  if (!Number.isSafeInteger(result) || result < 1 || result > MAX_LOCKER_PAGE_SIZE) {
+    throw serviceError('INVALID_INPUT', 'Page size must be an integer from 1 to 100.');
+  }
+  return result;
+}
+
+function filterHash(filters) {
+  return createHash('sha256')
+    .update(canonicalizeJson(filters), 'utf8')
+    .digest('hex');
+}
+
+function cursorChecksum(fields) {
+  return createHash('sha256')
+    .update(canonicalizeJson(fields), 'utf8')
+    .digest('hex');
+}
+
+function isCanonicalIsoDate(value) {
+  if (typeof value !== 'string') return false;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) && date.toISOString() === value;
+}
+
+function encodeReadCursor({ kind, direction, position, id, filtersHash }) {
+  const fields = {
+    version: LOCKER_READ_CURSOR_VERSION,
+    kind,
+    direction,
+    position,
+    id: String(id),
+    filtersHash,
+  };
+  return Buffer.from(canonicalizeJson({
+    ...fields,
+    checksum: cursorChecksum(fields),
+  }), 'utf8').toString('base64url');
+}
+
+function decodeReadCursor(cursor, kind, expectedFiltersHash) {
+  if (
+    typeof cursor !== 'string'
+    || cursor.length === 0
+    || cursor.length > 2048
+    || !/^[A-Za-z0-9_-]+$/.test(cursor)
+  ) {
+    throw serviceError('INVALID_INPUT', 'Cursor is invalid.');
+  }
+
+  let payload;
+  try {
+    const decoded = Buffer.from(cursor, 'base64url').toString('utf8');
+    payload = JSON.parse(decoded);
+    if (Buffer.from(decoded, 'utf8').toString('base64url') !== cursor) {
+      throw new Error('Non-canonical cursor encoding.');
+    }
+  } catch {
+    throw serviceError('INVALID_INPUT', 'Cursor is invalid.');
+  }
+
+  const expectedKeys = ['checksum', 'direction', 'filtersHash', 'id', 'kind', 'position', 'version'];
+  if (
+    payload === null
+    || typeof payload !== 'object'
+    || Array.isArray(payload)
+    || Object.keys(payload).sort().join(',') !== expectedKeys.join(',')
+    || payload.version !== LOCKER_READ_CURSOR_VERSION
+    || payload.kind !== kind
+    || !['forward', 'backward'].includes(payload.direction)
+    || typeof payload.id !== 'string'
+    || !/^[a-f\d]{24}$/i.test(payload.id)
+    || typeof payload.filtersHash !== 'string'
+    || !/^[\da-f]{64}$/.test(payload.filtersHash)
+    || typeof payload.checksum !== 'string'
+    || (
+      kind === 'lockers'
+      && payload.position !== null
+      && (!Number.isSafeInteger(payload.position) || payload.position < 1)
+    )
+    || (kind === 'events' && !isCanonicalIsoDate(payload.position))
+  ) {
+    throw serviceError('INVALID_INPUT', 'Cursor is invalid.');
+  }
+
+  const fields = {
+    version: payload.version,
+    kind: payload.kind,
+    direction: payload.direction,
+    position: payload.position,
+    id: payload.id,
+    filtersHash: payload.filtersHash,
+  };
+  if (
+    payload.checksum !== cursorChecksum(fields)
+    || payload.filtersHash !== expectedFiltersHash
+  ) {
+    throw serviceError('INVALID_INPUT', 'Cursor is invalid or does not match the requested filters.');
+  }
+  return fields;
+}
+
+function queryAfterCursor(cursor, field, direction) {
+  const operator = field === 'createdAt'
+    ? direction === 'forward' ? '$lt' : '$gt'
+    : direction === 'forward' ? '$gt' : '$lt';
+  const id = new mongoose.Types.ObjectId(cursor.id);
+  const position = field === 'createdAt' ? new Date(cursor.position) : cursor.position;
+  return {
+    $or: [
+      { [field]: { [operator]: position } },
+      { [field]: position, _id: { [operator]: id } },
+    ],
+  };
+}
+
+function mergeFilterAndCursor(filter, cursorFilter) {
+  return cursorFilter ? { $and: [filter, cursorFilter] } : filter;
+}
+
+function validLockerNumberQuery(cursor, direction) {
+  return mergeFilterAndCursor(
+    VALID_LOCKER_NUMBER_FILTER,
+    cursor ? queryAfterCursor(cursor, 'number', direction) : null,
+  );
+}
+
+function invalidLockerNumberQuery(cursor, direction) {
+  const query = { $nor: [VALID_LOCKER_NUMBER_FILTER] };
+  if (cursor) {
+    const operator = direction === 'forward' ? '$gt' : '$lt';
+    query._id = { [operator]: new mongoose.Types.ObjectId(cursor.id) };
+  }
+  return query;
+}
+
+async function findLockerRows(query, direction, limit, session, invalidNumbers = false) {
+  const sortDirection = direction === 'forward' ? 1 : -1;
+  const sort = invalidNumbers
+    ? { _id: sortDirection }
+    : { number: sortDirection, _id: sortDirection };
+  return Locker.collection.find(query, {
+    session,
+    ...PRESERVE_BSON_OPTIONS,
+  })
+    .sort(sort)
+    .limit(limit)
+    .toArray();
+}
+
+async function findLockerPageRows(cursor, direction, limit, session) {
+  const requestedRows = limit + 1;
+  const cursorIsInvalidNumber = cursor?.position === null;
+  let rows;
+
+  if (direction === 'forward') {
+    if (!cursor || cursorIsInvalidNumber) {
+      rows = await findLockerRows(
+        invalidLockerNumberQuery(cursor, direction),
+        direction,
+        requestedRows,
+        session,
+        true,
+      );
+      if (rows.length < requestedRows) {
+        rows.push(...await findLockerRows(
+          validLockerNumberQuery(null, direction),
+          direction,
+          requestedRows - rows.length,
+          session,
+        ));
+      }
+    } else {
+      rows = await findLockerRows(
+        validLockerNumberQuery(cursor, direction),
+        direction,
+        requestedRows,
+        session,
+      );
+    }
+  } else if (cursorIsInvalidNumber) {
+    rows = await findLockerRows(
+      invalidLockerNumberQuery(cursor, direction),
+      direction,
+      requestedRows,
+      session,
+      true,
+    );
+  } else {
+    rows = await findLockerRows(
+      validLockerNumberQuery(cursor, direction),
+      direction,
+      requestedRows,
+      session,
+    );
+    if (rows.length < requestedRows) {
+      rows.push(...await findLockerRows(
+        invalidLockerNumberQuery(null, direction),
+        direction,
+        requestedRows - rows.length,
+        session,
+        true,
+      ));
+    }
+  }
+  return rows;
+}
+
+async function withLockerReadTransaction(actorSessionToken, operation) {
+  return withAuthenticationTransaction(async (session) => {
+    const { staff } = await fenceAuthenticatedSessionInTransaction(actorSessionToken, session);
+    if (!['owner', 'receptionist'].includes(staff.role)) {
+      throw serviceError('NOT_AUTHORIZED', 'An active authorized Staff account is required.');
+    }
+    return operation(session);
+  });
+}
+
+function numericValue(value) {
+  if (typeof value === 'number') return value;
+  if (
+    value
+    && ['Int32', 'Double', 'Long', 'Decimal128'].includes(value._bsontype)
+  ) {
+    return Number(value.toString());
+  }
+  return Number.NaN;
+}
+
+function decimal128LockerNumber(value) {
+  const match = /^([+-]?)(\d+)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(value.toString());
+  if (!match || match[1] === '-') return null;
+
+  const fraction = match[3] || '';
+  const exponent = Number(match[4] || 0);
+  if (!Number.isSafeInteger(exponent)) return null;
+
+  let digits = `${match[2]}${fraction}`.replace(/^0+/, '');
+  if (digits.length === 0) return null;
+
+  const scale = exponent - fraction.length;
+  if (scale >= 0) {
+    if (digits.length + scale > MAX_LOCKER_NUMBER_TEXT.length) return null;
+    digits += '0'.repeat(scale);
+  } else {
+    const digitsToRemove = -scale;
+    if (digitsToRemove >= digits.length) return null;
+    if (/[1-9]/.test(digits.slice(-digitsToRemove))) return null;
+    digits = digits.slice(0, -digitsToRemove);
+  }
+
+  digits = digits.replace(/^0+/, '') || '0';
+  if (
+    digits.length > MAX_LOCKER_NUMBER_TEXT.length
+    || (
+      digits.length === MAX_LOCKER_NUMBER_TEXT.length
+      && digits > MAX_LOCKER_NUMBER_TEXT
+    )
+  ) {
+    return null;
+  }
+
+  const number = Number(digits);
+  return Number.isSafeInteger(number) && number > 0 ? number : null;
+}
+
+function validLockerNumber(value) {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+  }
+  if (value instanceof mongoose.mongo.Int32) {
+    return Number.isSafeInteger(value.value) && value.value > 0 ? value.value : null;
+  }
+  if (value instanceof mongoose.mongo.Double) {
+    return Number.isSafeInteger(value.value) && value.value > 0 ? value.value : null;
+  }
+  if (value instanceof mongoose.mongo.Long) {
+    const integer = value.toBigInt();
+    return integer > 0n && integer <= MAX_LOCKER_NUMBER_BIGINT
+      ? Number(integer)
+      : null;
+  }
+  if (value instanceof mongoose.mongo.Decimal128) {
+    return decimal128LockerNumber(value);
+  }
+  return null;
+}
+
+function isValidReadMemberId(value) {
+  return value instanceof mongoose.Types.ObjectId;
+}
+
+function snapshotDto(snapshot) {
+  if (
+    !snapshot
+    || typeof snapshot.id !== 'string'
+    || !/^[a-f\d]{24}$/i.test(snapshot.id)
+    || typeof snapshot.name !== 'string'
+    || !snapshot.name.trim()
+    || snapshot.name.length > 120
+    || !['owner', 'receptionist'].includes(snapshot.role)
+  ) {
+    return null;
+  }
+  return { id: snapshot.id, name: snapshot.name, role: snapshot.role };
 }
 
 function translateDuplicateKey(error) {
@@ -301,6 +651,381 @@ export async function createLocker({ number, actorSessionToken } = {}) {
   return withLockerTransaction(actorSessionToken, ['owner', 'receptionist'], async (session) => {
     const [locker] = await Locker.create([{ number: lockerNumber }], { session });
     return locker.toObject();
+  });
+}
+
+function lockerReadDto(locker, membersById, isQuarantined, duplicateNumber) {
+  const layoutIssues = getLockerLayoutIssues(locker);
+  const lockerNumber = validLockerNumber(locker.number);
+  const lockerRequiresReview = layoutIssues.length > 0
+    || lockerNumber === null
+    || isQuarantined
+    || duplicateNumber;
+  const slotsByNumber = new Map();
+  if (Array.isArray(locker.slots)) {
+    for (const slot of locker.slots) {
+      const slotNumber = numericValue(slot?.slotNumber);
+      if (!Number.isSafeInteger(slotNumber) || slotNumber < 1 || slotNumber > LOCKER_CAPACITY) {
+        continue;
+      }
+      const slots = slotsByNumber.get(slotNumber) || [];
+      slots.push(slot);
+      slotsByNumber.set(slotNumber, slots);
+    }
+  }
+
+  const slots = Array.from({ length: LOCKER_CAPACITY }, (_, index) => {
+    const slotNumber = index + 1;
+    const candidates = slotsByNumber.get(slotNumber) || [];
+    if (
+      lockerRequiresReview
+      || candidates.length !== 1
+      || !Object.hasOwn(candidates[0], 'member')
+    ) {
+      return { slotNumber, status: 'review_required', member: null };
+    }
+
+    const { member } = candidates[0];
+    if (member === null) return { slotNumber, status: 'available', member: null };
+    if (!isValidReadMemberId(member)) {
+      return { slotNumber, status: 'review_required', member: null };
+    }
+
+    const resolvedMember = membersById.get(member.toHexString());
+    if (!resolvedMember || resolvedMember.isArchived !== false) {
+      return { slotNumber, status: 'review_required', member: null };
+    }
+    return {
+      slotNumber,
+      status: 'occupied',
+      member: {
+        id: String(resolvedMember._id),
+        memberId: resolvedMember.memberId,
+        fullName: resolvedMember.fullName,
+        photoUrl: resolvedMember.photoUrl ?? null,
+      },
+    };
+  });
+  const counts = {
+    occupiedCount: slots.filter(({ status }) => status === 'occupied').length,
+    availableCount: slots.filter(({ status }) => status === 'available').length,
+    reviewRequiredCount: slots.filter(({ status }) => status === 'review_required').length,
+  };
+  return {
+    id: String(locker._id),
+    number: lockerNumber,
+    status: lockerRequiresReview || slots.some(({ status }) => status === 'review_required')
+      ? 'review_required'
+      : 'normal',
+    ...counts,
+    slots,
+  };
+}
+
+export async function listLockers(input = {}) {
+  const values = validateReadInput(
+    input,
+    new Set(['actorSessionToken', 'limit', 'cursor']),
+    'Locker list input',
+  );
+  const limit = pageSize(values.limit);
+  const filtersHash = filterHash({ resource: 'lockers' });
+  const cursor = values.cursor === undefined
+    ? null
+    : decodeReadCursor(values.cursor, 'lockers', filtersHash);
+  if (
+    cursor
+    && cursor.position !== null
+    && !Number.isSafeInteger(cursor.position)
+  ) {
+    throw serviceError('INVALID_INPUT', 'Cursor is invalid.');
+  }
+  await Promise.all([Locker.init(), LockerAnomalyReview.init(), Member.init()]);
+
+  return withLockerReadTransaction(values.actorSessionToken, async (session) => {
+    const direction = cursor?.direction || 'forward';
+    const rows = await findLockerPageRows(cursor, direction, limit, session);
+    const hasMore = rows.length > limit;
+    const pageRows = rows.slice(0, limit);
+    if (direction === 'backward') pageRows.reverse();
+    if (pageRows.length === 0) {
+      return {
+        lockers: [],
+        pageSize: limit,
+        nextCursor: null,
+        previousCursor: null,
+      };
+    }
+
+    const lockerIds = pageRows.map(({ _id }) => _id);
+    const memberIds = new Map();
+    for (const locker of pageRows) {
+      if (!Array.isArray(locker.slots)) continue;
+      for (const slot of locker.slots) {
+        if (isValidReadMemberId(slot?.member)) {
+          memberIds.set(slot.member.toHexString(), slot.member);
+        }
+      }
+    }
+    const [members, reviewRecords, duplicateNumbers] = await Promise.all([
+      memberIds.size > 0
+        ? Member.collection.find(
+          { _id: { $in: [...memberIds.values()] } },
+          { session, ...PRESERVE_BSON_OPTIONS },
+        ).project({
+          _id: 1,
+          memberId: 1,
+          fullName: 1,
+          photoUrl: 1,
+          isArchived: 1,
+        }).toArray()
+        : [],
+      LockerAnomalyReview.collection.find(
+        { lockerId: { $in: lockerIds }, status: { $in: ['pending', 'reviewed'] } },
+        { session },
+      ).project({ lockerId: 1 }).toArray(),
+      Locker.collection.aggregate([
+        {
+          $match: {
+            number: {
+              $in: [...new Set(pageRows.map(({ number }) => validLockerNumber(number)))]
+                .filter((number) => number !== null),
+            },
+          },
+        },
+        { $group: { _id: '$number', count: { $sum: 1 } } },
+        { $match: { count: { $gt: 1 } } },
+      ], { session }).toArray(),
+    ]);
+
+    const membersById = new Map(members.map((member) => [
+      member._id.toHexString(),
+      member,
+    ]));
+    const quarantinedIds = new Set(reviewRecords.map(({ lockerId }) => lockerId.toHexString()));
+    const duplicateNumberSet = new Set(duplicateNumbers
+      .map(({ _id }) => validLockerNumber(_id))
+      .filter((number) => number !== null));
+    const first = pageRows[0];
+    const last = pageRows.at(-1);
+    return {
+      lockers: pageRows.map((locker) => lockerReadDto(
+        locker,
+        membersById,
+        quarantinedIds.has(locker._id.toHexString()),
+        duplicateNumberSet.has(validLockerNumber(locker.number)),
+      )),
+      pageSize: limit,
+      nextCursor: (
+        direction === 'forward'
+          ? hasMore
+          : cursor !== null
+      )
+        ? encodeReadCursor({
+          kind: 'lockers',
+          direction: 'forward',
+          position: validLockerNumber(last.number),
+          id: last._id,
+          filtersHash,
+        })
+        : null,
+      previousCursor: (
+        direction === 'backward'
+          ? hasMore
+          : cursor !== null
+      )
+        ? encodeReadCursor({
+          kind: 'lockers',
+          direction: 'backward',
+          position: validLockerNumber(first.number),
+          id: first._id,
+          filtersHash,
+        })
+        : null,
+    };
+  });
+}
+
+function lockerHistoryMemberDto(memberId, member) {
+  const dto = { id: String(memberId) };
+  if (!member || member.isArchived !== false) return dto;
+  return {
+    ...dto,
+    memberId: member.memberId,
+    fullName: member.fullName,
+  };
+}
+
+function lockerEventDto(event, lockerNumbers, membersById) {
+  const actor = snapshotDto(event.actorSnapshot);
+  const slotNumber = numericValue(event.slotNumber);
+  return {
+    id: String(event._id),
+    lockerNumber: lockerNumbers.get(event.locker.toHexString()) ?? null,
+    slotNumber: Number.isSafeInteger(slotNumber) && slotNumber >= 1 && slotNumber <= LOCKER_CAPACITY
+      ? slotNumber
+      : null,
+    action: event.action,
+    member: lockerHistoryMemberDto(
+      event.member,
+      membersById.get(event.member.toHexString()),
+    ),
+    ...(actor ? { actor } : {}),
+    createdAt: event.createdAt,
+  };
+}
+
+export async function getLockerAssignmentHistory(input = {}) {
+  const values = validateReadInput(
+    input,
+    new Set([
+      'actorSessionToken',
+      'lockerNumber',
+      'slotNumber',
+      'memberId',
+      'limit',
+      'cursor',
+    ]),
+    'Locker assignment history input',
+  );
+  if (
+    values.lockerNumber === undefined
+    && values.slotNumber === undefined
+    && values.memberId === undefined
+  ) {
+    throw serviceError('INVALID_INPUT', 'At least one history filter is required.');
+  }
+  const lockerNumber = values.lockerNumber === undefined
+    ? undefined
+    : requirePositiveInteger(values.lockerNumber, 'Locker number');
+  const slotNumber = values.slotNumber === undefined
+    ? undefined
+    : requireSlotNumber(values.slotNumber);
+  if (
+    values.memberId !== undefined
+    && (typeof values.memberId !== 'string' || !MEMBER_IDENTIFIER_REGEX.test(values.memberId))
+  ) {
+    throw serviceError('INVALID_INPUT', 'Member identifier is invalid.');
+  }
+  const limit = pageSize(values.limit);
+  const filters = {
+    lockerNumber: lockerNumber ?? null,
+    slotNumber: slotNumber ?? null,
+    memberId: values.memberId ?? null,
+  };
+  const filtersHash = filterHash(filters);
+  const cursor = values.cursor === undefined
+    ? null
+    : decodeReadCursor(values.cursor, 'events', filtersHash);
+  await Promise.all([Locker.init(), LockerAssignmentEvent.init(), Member.init()]);
+
+  return withLockerReadTransaction(values.actorSessionToken, async (session) => {
+    const eventFilter = {};
+    if (lockerNumber !== undefined) {
+      const matchingLockers = await Locker.collection.find(
+        { number: lockerNumber },
+        { session },
+      ).project({ _id: 1 }).limit(2).toArray();
+      if (matchingLockers.length === 0) {
+        throw serviceError('LOCKER_NOT_FOUND', `Locker #${lockerNumber} was not found.`);
+      }
+      if (matchingLockers.length > 1) {
+        throw serviceError('LEGACY_LOCKER_AMBIGUOUS', `Locker #${lockerNumber} has duplicate legacy records.`);
+      }
+      eventFilter.locker = matchingLockers[0]._id;
+    }
+    if (slotNumber !== undefined) eventFilter.slotNumber = slotNumber;
+    if (values.memberId !== undefined) {
+      if (/^[a-f\d]{24}$/i.test(values.memberId)) {
+        eventFilter.member = new mongoose.Types.ObjectId(values.memberId);
+      } else {
+        const member = await Member.collection.findOne(
+          { memberId: values.memberId.toUpperCase() },
+          { session, projection: { _id: 1 } },
+        );
+        if (!member) throw serviceError('MEMBER_NOT_FOUND', 'Member was not found.');
+        eventFilter.member = member._id;
+      }
+    }
+
+    const direction = cursor?.direction || 'forward';
+    const sortDirection = direction === 'forward' ? -1 : 1;
+    const query = mergeFilterAndCursor(
+      eventFilter,
+      cursor ? queryAfterCursor(cursor, 'createdAt', direction) : null,
+    );
+    const rows = await LockerAssignmentEvent.collection.find(query, {
+      session,
+      ...PRESERVE_BSON_OPTIONS,
+    })
+      .sort({ createdAt: sortDirection, _id: sortDirection })
+      .limit(limit + 1)
+      .toArray();
+    const hasMore = rows.length > limit;
+    const pageRows = rows.slice(0, limit);
+    if (direction === 'backward') pageRows.reverse();
+    if (pageRows.length === 0) {
+      return { events: [], pageSize: limit, nextCursor: null, previousCursor: null };
+    }
+
+    const lockerIds = [...new Map(pageRows.map(({ locker }) => [
+      locker.toHexString(),
+      locker,
+    ])).values()];
+    const memberIds = [...new Map(pageRows.map(({ member }) => [
+      member.toHexString(),
+      member,
+    ])).values()];
+    const [lockers, members] = await Promise.all([
+      Locker.collection.find(
+        { _id: { $in: lockerIds } },
+        { session, ...PRESERVE_BSON_OPTIONS },
+      ).project({ _id: 1, number: 1 }).toArray(),
+      Member.collection.find(
+        { _id: { $in: memberIds } },
+        { session, ...PRESERVE_BSON_OPTIONS },
+      ).project({ _id: 1, memberId: 1, fullName: 1, isArchived: 1 }).toArray(),
+    ]);
+    const lockerNumbers = new Map(lockers.map((locker) => [
+      locker._id.toHexString(),
+      Number.isSafeInteger(numericValue(locker.number)) ? numericValue(locker.number) : null,
+    ]));
+    const membersById = new Map(members.map((member) => [
+      member._id.toHexString(),
+      member,
+    ]));
+    const first = pageRows[0];
+    const last = pageRows.at(-1);
+    return {
+      events: pageRows.map((event) => lockerEventDto(event, lockerNumbers, membersById)),
+      pageSize: limit,
+      nextCursor: (
+        direction === 'forward'
+          ? hasMore
+          : cursor !== null
+      )
+        ? encodeReadCursor({
+          kind: 'events',
+          direction: 'forward',
+          position: new Date(last.createdAt).toISOString(),
+          id: last._id,
+          filtersHash,
+        })
+        : null,
+      previousCursor: (
+        direction === 'backward'
+          ? hasMore
+          : cursor !== null
+      )
+        ? encodeReadCursor({
+          kind: 'events',
+          direction: 'backward',
+          position: new Date(first.createdAt).toISOString(),
+          id: first._id,
+          filtersHash,
+        })
+        : null,
+    };
   });
 }
 
@@ -695,20 +1420,30 @@ async function releaseMemberLockerAssignments(member, archivedAt, session) {
 export async function archiveMember(
   { memberId, reason, actorSessionToken } = {},
 ) {
-  const id = requireObjectId(memberId, 'Member ID');
+  const identifier = isObjectId(memberId)
+    ? { _id: requireObjectId(memberId, 'Member ID') }
+    : typeof memberId === 'string' && /^GYM-\d{4,}$/i.test(memberId)
+      ? { memberId: memberId.toUpperCase() }
+      : null;
+  if (!identifier) throw serviceError('INVALID_INPUT', 'Member ID is invalid.');
+  const missingMemberId = identifier._id;
   if (typeof reason !== 'string' || !reason.trim()) {
     throw serviceError('INVALID_INPUT', 'Archive reason is required.');
   }
   const archiveReason = reason.trim();
 
   return withLockerTransaction(actorSessionToken, ['owner'], async (session, actor) => {
-    const member = await Member.collection.findOne({ _id: id }, { session });
+    const member = await Member.collection.findOne(identifier, { session });
     if (!member) {
-      const lockers = await Locker.collection.find(
-        { 'slots.member': id },
-        { session },
-      ).toArray();
-      const anomalies = lockers.flatMap((locker) => anomaliesForMissingMember(locker, id));
+      const lockers = missingMemberId
+        ? await Locker.collection.find(
+            { 'slots.member': missingMemberId },
+            { session },
+          ).toArray()
+        : [];
+      const anomalies = missingMemberId
+        ? lockers.flatMap((locker) => anomaliesForMissingMember(locker, missingMemberId))
+        : [];
       if (anomalies.length > 0) {
         const error = serviceError(
           'LEGACY_MEMBER_UNRESOLVED',
@@ -764,6 +1499,7 @@ export async function archiveMember(
 
     return {
       memberId: member._id,
+      publicMemberId: member.memberId,
       isArchived: true,
       archiveDateKey,
       memberVersion,

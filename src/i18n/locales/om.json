@@ -84,6 +84,184 @@
     "loadingMembers": "Miseensonni fe'amaa jiru...",
     "noMembersFound": "Miseensi filatameen walsimu hin argamne."
   },
+  "memberRead": {
+    "sourceNotice": "Galmeen miseensotaa armaan gadii sarvarii irraa fe'ame. Safartuun dashboardii fi tarkaanfiileen durii ammas kuusaa naannoo irratti hundaa'u.",
+    "searchPlaceholder": "Eenyummeessaa miseensaa ykn lakkoofsa bilbilaa duraa barbaadi",
+    "retry": "Irra deebi'i",
+    "noMatchingMembersPage": "Fuula kana irratti miseensi barbaadamu hin jiru. Itti fufuuf dabalata fe'i.",
+    "statusFilterPaginationNote": "Calalli haalaa fuulota hanga ammaatti fe'aman irratti hojjeta. Barbaacha itti fufuuf dabalata fe'i.",
+    "loadMore": "Miseensota dabalataa fe'i",
+    "loadingMore": "Miseensota fe'aa jira...",
+    "listUnavailable": "Galmee miseensotaa sarvarii irraa argachuun hin danda'amne.",
+    "legacySmsUnavailable": "Galmeen miseensaa kuusaa naannoo durii hin jiru. SMS ammas adeemsa naannoo addaati.",
+    "serverTitle": "Galmee miseensaa sarvarii irraa",
+    "serverDescription": "Cuunfaa API miseensaa mirkanaa'e irraa argame; dubbisuuf qofa. Odeeffannoon quunnamtii addatti kuufama.",
+    "name": "Maqaa",
+    "memberId": "Eenyummeessaa Miseensaa",
+    "phone": "Bilbila",
+    "plan": "Paakeejii",
+    "joined": "Kan makame",
+    "expires": "Kan dhumu",
+    "emergencyContact": "Quunnamtii balaa tasaa",
+    "balanceDue": "Haftee kaffaltii",
+    "notProvided": "Hin kennamne",
+    "legacyMemberUnavailable": "Galmeen miseensaa kuusaa naannoo wajjin wal simu hin jiru.",
+    "legacySupplementaryUnavailable": "Odeeffannoo kaffaltii, seensaa ykn locker keessaa muraasa kuusaa naannoo irraa argachuun hin danda'amne.",
+    "loadingProfile": "Seenaa miseensaa fe'aa jira...",
+    "returnToList": "Gara tarree miseensotaatti deebi'i",
+    "legacyProfileUnavailable": "Galmeen miseensaa sarvarii irraa fe'ame. Galmeen naannoo wajjin wal simu hin jiru. Seenaaleen kaffaltii fi seensaa sarvarii irraa argaman ni mul'atu; odeeffannoon miseensaa durii, jijjiiramoonni naannoo fi locker garuu hin mul'atan.",
+    "legacyWorkflowNotice": "Jijjiiramoonni quunnamtii, seenaa kaffaltii fi seenaa seensaa sarvarii irraa argamu. Odeeffannoon miseensaa durii, jijjiiramoonni biroo fi odeeffannoon locker armaan gadii ammas kuusaa naannoo fayyadamu; backend wajjin hin walsimsiifaman.",
+    "legacySectionTitle": "Odeeffannoo fi hojiiwwan miseensaa kuusaa naannoo durii",
+    "errors": {
+      "notFound": "Miseensi kun hin argamne ykn akkaawuntii keessaniif hin argamu.",
+      "sessionExpired": "Yeroon seensaa keessanii dhumeera. Itti fufuuf irra deebi'aa seenaa.",
+      "searchFormat": "Eenyummeessaa miseensaa duraa (GYM-) ykn lakkoofsa bilbilaa duraa barbaadi.",
+      "network": "Sarvarii bira ga'uun hin danda'amne. Walqunnamtii sakatta'aa irra deebi'aa yaalaa.",
+      "generic": "Galmee miseensotaa fe'uun hin danda'amne. Maaloo irra deebi'aa yaalaa."
+    }
+  },
+  "memberPaymentHistory": {
+    "loading": "Seenaa kaffaltii sarvarii fe'aa jira...",
+    "retry": "Irra deebi'i",
+    "type": "Gosa",
+    "balanceDue": "Haftee kaffaltii",
+    "priorDebt": "Liqii durii eegame",
+    "installment": "Kaffaltii kutaa",
+    "partial": "Walakkaa",
+    "full": "Guutuu",
+    "errors": {
+      "sessionExpired": "Yeroon seensaa keessanii dhumeera. Itti fufuuf irra deebi'aa seenaa.",
+      "notFound": "Miseensi kun amma hin argamu.",
+      "network": "Seenaa kaffaltii fe'uun hin danda'amne. Walqunnamtii keessan mirkaneessaa irra deebi'aa yaalaa.",
+      "generic": "Seenaa kaffaltii sarvarii fe'uun hin danda'amne. Irra deebi'aa yaalaa."
+    }
+  },
+  "memberAttendanceHistory": {
+    "loading": "Seenaa seensaa sarvarii fe'aa jira...",
+    "retry": "Irra deebi'i",
+    "addisTime": "Sa'aatiin yeroo Addis Ababaatiin agarsiifama",
+    "errors": {
+      "sessionExpired": "Yeroon seensaa keessanii dhumeera. Itti fufuuf irra deebi'aa seenaa.",
+      "notFound": "Miseensi kun amma hin argamu.",
+      "network": "Seenaa seensaa fe'uun hin danda'amne. Walqunnamtii keessan mirkaneessaa irra deebi'aa yaalaa.",
+      "generic": "Seenaa seensaa sarvarii fe'uun hin danda'amne. Irra deebi'aa yaalaa."
+    }
+  },
+  "memberAttendanceMutation": {
+    "errors": {
+      "sessionExpired": "Yeroon seensaa keessanii dhumeera. Ammas seenaa.",
+      "csrf": "Yeroon nageenyaa jijjiirameera. Ammas seenaa fi irra deebi'aa yaalaa.",
+      "forbidden": "Tarkaanfiin seensaa kan Owner ykn Receptionist hayyamame qofaan raawwatama.",
+      "notFound": "Miseensi ykn daawwannaan seensaa hin argamne.",
+      "validation": "Gaaffiin seensaa sirrii miti. Miseensa ykn daawwanna mirkaneessaa irra deebi'aa yaalaa.",
+      "conflict": "Tarkaanfiin seensaa wal fakkaatu ykn haaraan amma adeemsaa keessa jira ykn xumurameera.",
+      "uncertain": "Bu'aan sarvarii mirkanaa'uu hin dandeenye. Hanga seensaa haaromsittan amma irra deebi'i hin jedhu.",
+      "generic": "Tarkaanfiin seensaa mirkanaa'uu hin dandeenye. Irra deebi'i osoo hinyaalaa seensaa haaromsaa."
+    }
+  },
+  "memberContact": {
+    "edit": "Quunnamtii Gulaali",
+    "photoUrlLabel": "URL suuraa",
+    "photoUrlHelp": "URL suuraa HTTP(S) fayyadamaa. Suuraan base64 asitti kuufamuu hin danda'u.",
+    "saving": "Olkaa'aa jira...",
+    "save": "Jijjiirama Olkaa'i",
+    "saved": "Odeeffannoon quunnamtii sarvariin mirkanaa'eera. Odeeffannoon kuusaa naannoo durii hin jijjiiramne.",
+    "errors": {
+      "photoUrl": "URL suuraa HTTP(S) galchaa; suuraan base64 hin deeggaramu.",
+      "sessionExpired": "Yeroon seensaa keessanii dhumeera. Itti fufuuf irra deebi'aa seenaa.",
+      "notFound": "Miseensi kun amma hin argamu.",
+      "phoneConflict": "Lakkoofsi bilbilaa kun miseensa biraatiif ramadameera.",
+      "concurrentUpdate": "Miseensi kun bakka biraatti jijjiirameera. Fuula haaromsaa irra deebi'aa yaalaa.",
+      "validation": "Odeeffannoo quunnamtii mirkaneessaa irra deebi'aa yaalaa.",
+      "network": "Sarvarii bira ga'uun hin danda'amne. Odeeffannoon quunnamtii kuufame hin jijjiiramne.",
+      "generic": "Odeeffannoo quunnamtii olkaa'uun hin danda'amne. Fuulli kuufame hin jijjiiramne."
+    }
+  },
+  "memberFreeze": {
+    "frozen": "Qabbanaa'uun miseensaa sarvariin mirkanaa'eera.",
+    "unfrozen": "Qabbanaa'uun miseensaa irraa kaafamuun sarvariin mirkanaa'eera.",
+    "recoveryUnavailable": "Sirreessuun odeeffannoo qabbanaa'uu dogoggoraa adeemsa kana keessatti hin jiru. Jijjiirama naannoo irratti hin raawwatamne.",
+    "errors": {
+      "sessionExpired": "Yeroon seensaa keessanii dhumeera. Itti fufuuf irra deebi'aa seenaa.",
+      "csrf": "Mallattoon nageenyaa mirkanaa'uu hin dandeenye. Fuula haaromsaa yookaan irra deebi'aa seenaa.",
+      "forbidden": "Haala qabbanaa'uu miseensa kanaa jijjiiruuf hayyamamoo miti.",
+      "notFound": "Miseensi kun amma hin argamu.",
+      "validation": "Odeeffannoo qabbanaa'uu mirkaneessaa irra deebi'aa yaalaa.",
+      "conflict": "Haalli qabbanaa'uu miseensa kanaa jijjiirameera. Fuula haaromsaa irra deebi'aa yaalaa.",
+      "network": "Sarvarii bira ga'uun hin danda'amne. Jijjiirama qabbanaa'uu naannoo irratti hin raawwatamne.",
+      "inProgress": "Miseensa kanaaf fooyya'iinsi qabbanaa'uu adeemsa irra jira.",
+      "generic": "Haalli qabbanaa'uu sarvariin mirkanaa'uu hin dandeenye."
+    }
+  },
+  "memberArchive": {
+    "archived": "Galmeewwan miseensichaa kuusamuu isaanii sarvariin mirkaneesseera.",
+    "restored": "Miseensichi deebifamuu isaa mirkanaa'eera. Guyyaan xumuraa fi seenaa sarvariin eegu hin jijjiiramne.",
+    "errors": {
+      "sessionExpired": "Yeroon seensaa keessanii dhumeera. Itti fufuuf irra deebi'aa seenaa.",
+      "forbidden": "Abbaan qofa miseensota kuusuu ykn deebisuu danda'a.",
+      "notFound": "Miseensi kun amma hin argamu.",
+      "validation": "Odeeffannoo kuusaa mirkaneessaa irra deebi'aa yaalaa.",
+      "conflict": "Haalli kuusaa miseensichaa jijjiirameera. Irra deebi'aa yaaluun dura fuula haaromsaa.",
+      "uncertain": "Sarvariin bu'aa mirkaneessuu hin dandeenye. Irra deebi'aa yaaluun dura miseensicha haaromsaa.",
+      "generic": "Haalli kuusaa miseensichaa sarvariin mirkaneessuu hin dandeenye."
+    }
+  },
+  "memberArchive": {
+    "archived": "Galmeewwan miseensichaa kuusamuu isaanii sarvariin mirkaneesseera.",
+    "restored": "Miseensichi deebifamuu isaa mirkanaa'eera. Guyyaan xumuraa fi seenaa sarvariin eegu hin jijjiiramne.",
+    "errors": {
+      "sessionExpired": "Yeroon seensaa keessanii dhumeera. Itti fufuuf irra deebi'aa seenaa.",
+      "csrf": "Mallattoon nageenyaa mirkanaa'uu hin dandeenye. Fuula haaromsaa yookaan irra deebi'aa seenaa.",
+      "forbidden": "Abbaan qofa miseensota kuusuu ykn deebisuu danda'a.",
+      "notFound": "Miseensi kun amma hin argamu.",
+      "validation": "Odeeffannoo kuusaa mirkaneessaa irra deebi'aa yaalaa.",
+      "conflict": "Haalli kuusaa miseensichaa jijjiirameera. Irra deebi'aa yaaluun dura fuula haaromsaa.",
+      "uncertain": "Sarvariin bu'aa mirkaneessuu hin dandeenye. Irra deebi'aa yaaluun dura miseensicha haaromsaa.",
+      "inProgress": "Fooyya'iinsi kuusaa miseensa kanaa adeemsa irra jira.",
+      "generic": "Haalli kuusaa miseensichaa sarvariin mirkaneessuu hin dandeenye."
+    }
+  },
+  "memberRenewal": {
+    "startNewAttempt": "Haaromsa Haaraa Jalqabi",
+    "errors": {
+      "sessionExpired": "Yeroo kee xumurameera. Ammas seeni.",
+      "csrf": "Tokkummaan nageenya kee mirkanaa'uu hin dandeenye.",
+      "forbidden": "Miseensota haaromsuuuf hayyamamoo miti.",
+      "ineligible": "Miseensi kun haaromsuuf hin eegalamne.",
+      "concurrent": "Miseensi kun bakka biraatti jijjirameera.",
+      "idempotencyConflict": "Furtuun haaromsaa kanaa gaaffii biraatiif tajaajileera.",
+      "network": "Sarvarii bira ga'uun hin dandeenye. Odeeffannoo walfakkaataan irra deebi'i.",
+      "serviceUnavailable": "Tajaajila haaromsaa amma hin jiru.",
+      "validation": "Odeeffannoo haaromsaa mirkaneessi.",
+      "uncertain": "Bu'aan haaromsaa nagaan hin mirkanaa'in.",
+      "newAttemptRequired": "Odeeffannoon haaromsaa jijjirameera. Yaalii haaraa jalqabi.",
+      "generic": "Haaromsaa xumuruun hin danda'amne."
+    }
+  },
+  "memberRegister": {
+    "serverNotice": "Galmeen haaraan sarvarii irratti olkaa'ama. Gabaasni maallaqaa naannoo durii fi sakatta'insi seensaa ammayyuu galmeewwan sarvarii haaraa hin dubbisan.",
+    "serverSavedNotice": "Sarvarii irratti olkaa'ameera. Gabaasni maallaqaa naannoo durii fi sakatta'insi seensaa ammayyuu galmee kana hin hammatan.",
+    "photoUrlLabel": "URL Suuraa (Dirqama Miti)",
+    "photoUrlPlaceholder": "https://example.com/member-photo.jpg",
+    "photoUrlHelp": "URL suuraa HTTP(S) galchaa yookaan duwwaa dhiisaa. Suuraan base64 hin deeggaramu.",
+    "clearPhoto": "URL Suuraa Haqi",
+    "startNewAttempt": "Yaalii Galmee Haaraa Jalqabi",
+    "errors": {
+      "photoUrl": "URL suuraa HTTP(S) sirrii hanga arfii 2,048 qabu galchaa; suuraan base64 hin deeggaramu.",
+      "phone": "Maaloo lakkoofsa bilbila moobaayilaa Itoophiyaa sirrii galchaa (fkn. 0911111111 ykn +251911111111).",
+      "amount": "Seera paakeejii filatamee keessatti hamma qarshii sirrii lakkoofsa kurnyee lama hin caalle galchaa.",
+      "sessionExpired": "Yeroon seensaa keessanii dhumeera. Itti fufuuf irra deebi'aa seenaa.",
+      "csrf": "Mirkaneessi nageenyaa mirkanaa'uu hin dandeenye. Irra deebi'aa seenaa ykn fuula haaromsaa yaalaa.",
+      "forbidden": "Miseensota galmeessuuf hayyama hin qabdan.",
+      "phoneConflict": "Miseensi lakkoofsa bilbilaa kanaan galmaa'e jira.",
+      "idempotencyConflict": "Furtuun ergaa kanaa gaaffii galmee biraatiif duraan tajaajileera. Osoo irra deebi'anii hin ergin dura odeeffannoo jijjiiraa ykn yaalii haaraa jalqabaa.",
+      "registrationChanged": "Odeeffannoon galmee yaalii kana jalqabee booda jijjirameera. Osoo hin dhiheen dura yaalii galmee haaraa jalqabi.",
+      "validation": "Odeeffannoo galmee mirkaneessaa irra deebi'aa yaalaa.",
+      "network": "Sarvarii bira ga'uun hin danda'amne. Odeeffannoo walfakkaataan nagaa ta'een irra deebi'uu dandeessu.",
+      "serviceUnavailable": "Tajaajilli galmee yeroof hin argamu. Odeeffannoo walfakkaataan nagaa ta'een irra deebi'uu dandeessu.",
+      "generic": "Galmeen miseensaa xumuramuu hin dandeenye. Maaloo irra deebi'aa yaalaa."
+    }
+  },
   "attendance": {
     "title": "Galmee Seensa Guyyaa",
     "subtitle": "Seensa fi ba'insa miseensotaa fi sa'aatii socho'insaa hordofaa.",

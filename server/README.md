@@ -1,8 +1,7 @@
 # Balcha GYM Backend Foundation
 
-This package contains the backend foundation, Phase 8.4.1 authentication domain models,
-Phase 8.4.2 authentication/session services, and the authentication HTTP layer. It does
-not contain business APIs or frontend migration.
+This package contains the backend foundation, authentication and session services,
+business APIs, and the authentication HTTP layer. It does not contain frontend migration.
 
 ## Requirements
 
@@ -86,6 +85,66 @@ Review IDs use issue-specific v2 fingerprints derived from the authoritative raw
 source in the same transaction; full source snapshots are retained separately. Unsupported
 fingerprint values abort detection rather than collapsing to a shared identity. Existing
 legacy review records are preserved and may coexist with a new v2 review after rollout.
+
+## Locker read APIs
+
+Both Locker read endpoints require an active Owner or Receptionist session. The route
+validates the session and the service revalidates and fences it inside its transaction.
+GET requests do not require a CSRF token. Responses use the standard
+`{ "status": "ok", "data": ... }` envelope and receive the existing private, no-cache
+headers.
+
+### `GET /api/lockers`
+
+Optional query parameters:
+
+- `limit`: page size, default `25`, maximum `100`.
+- `cursor`: opaque keyset cursor validated and scoped to the Locker listing.
+
+Lockers with missing or invalid numbers are returned first in stable `_id` order and
+marked `review_required`; valid Locker numbers follow in ascending order. The response
+data contains `lockers`, `pageSize`, `nextCursor`, and `previousCursor`. Each Locker
+DTO contains its public `id`, `number`, `status`, derived `occupiedCount`, `availableCount`,
+`reviewRequiredCount`, and four slot DTOs ordered by `slotNumber`. A slot is available
+only when its layout is valid and its Member reference is explicitly `null`. An
+occupied slot exposes only the Member resource ID, public Member ID, name, and photo
+URL. Counts are derived and never stored.
+
+Keyset pagination continues through the invalid-number bucket and then crosses into
+the valid-number bucket. BSON numeric values, including `Decimal128`, are validated
+without lossy conversion.
+
+Malformed Locker numbers or layouts, active anomaly-review records, duplicate Locker
+numbers, unresolved Member references, and archived Member references are reported as
+`review_required`. Malformed or quarantined Locker layouts expose four review-required slots. An
+unresolved or archived Member slot is unavailable and exposes no Member details.
+Other well-formed slots may still be reported normally. Raw Locker records and anomaly
+review evidence are never included in the response.
+
+### `GET /api/locker-assignments`
+
+At least one filter is required:
+
+- `lockerNumber`: positive Locker number; resolves to the Locker ObjectId.
+- `slotNumber`: integer from `1` to `4`.
+- `memberId`: public Member ID (`GYM-...`) or Member resource ID.
+
+Filters may be combined. Optional `limit` and `cursor` use the same `25` default and
+`100` maximum as Locker listing. History is ordered newest first by `(createdAt, _id)`.
+The response data contains `events`, `pageSize`, `nextCursor`, and `previousCursor`.
+Cursor values are validated and bound to the active filter set. There is no unfiltered
+global history query.
+
+Event DTOs whitelist the event ID, Locker number, slot number, action, Member reference,
+and timestamp. Member details are limited to public identifiers and name; archived
+Members expose only their resource ID. Historical actor attribution comes only from
+the stored actor snapshot (`id`, `name`, and `role`). Legacy events without a valid
+snapshot remain readable with the `actor` field omitted.
+
+These GET operations do not create or modify Locker anomaly-review records, Locker
+documents, Members, or assignment events. Existing scan and mutation workflows remain
+responsible for anomaly-review records. History is read-only and append-only records
+are neither rewritten nor backfilled.
 
 New Locker assignment and release history events retain an immutable actor snapshot
 (`id`, `name`, and `role`) from the authenticated Staff record at event time, alongside

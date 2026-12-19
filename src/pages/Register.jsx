@@ -1,158 +1,293 @@
 import { useState, useRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
-import { createMember } from '../api/client';
+import { ApiError } from '../api/httpClient.js';
 import {
-  PLAN_PRICES,
-  getPaymentBounds,
-  calculateRegistrationSummary,
-} from '../utils/calculateNewExpiry';
-import { toLocalDateKey } from '../utils/dateUtils';
+  calculateRegistrationCentsPreview,
+  etbToCents,
+  formatCentsAsEtb,
+  generateIdempotencyKey,
+  memberRegistrationErrorKey,
+  normalizeRegistrationPhotoUrl,
+  registerMember,
+  validateRegistrationAmountCents,
+} from '../api/memberMutationService.js';
+import { toMemberPresentation } from '../utils/memberPresentation.js';
+import { PLAN_PRICES, getPaymentBounds } from '../utils/calculateNewExpiry';
+import { formatLocalDate, toLocalDateKey } from '../utils/dateUtils';
 import { requireValidEthiopianPhone } from '../utils/phoneUtils';
 import MemberCard from '../components/MemberCard';
-import { format } from 'date-fns';
+import {
+  getRegistrationAttemptState,
+  subscribeToRegistrationAttempt,
+  updateRegistrationAttemptState,
+} from '../utils/registrationAttemptStore.js';
 import {
   UserPlus,
-  Camera,
-  Upload,
   User,
   ShieldAlert,
   CheckCircle,
+  X,
 } from 'lucide-react';
 
 function getInitialForm() {
   return {
     fullName: '',
     phone: '',
+    photoUrl: '',
     plan: 'monthly',
     joinDate: toLocalDateKey(),
-    amount: PLAN_PRICES.monthly,
+    amount: String(PLAN_PRICES.monthly),
     method: 'cash',
     emergencyContact: '',
     address: '',
   };
 }
 
+function getValidPreviewPhotoUrl(rawUrl) {
+  try {
+    return normalizeRegistrationPhotoUrl(rawUrl);
+  } catch {
+    return null;
+  }
+}
+
 export default function Register() {
   const { t } = useTranslation();
-  const [form, setForm] = useState(getInitialForm);
-  const [photoPreview, setPhotoPreview] = useState(null);
-  const [isCameraActive, setIsCameraActive] = useState(false);
-  const [createdMember, setCreatedMember] = useState(null);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState(null);
+  const storedState = getRegistrationAttemptState();
+  const [form, setForm] = useState(() => storedState.form ? storedState.form : getInitialForm());
+  const [createdMember, setCreatedMember] = useState(storedState.createdMember);
+  const [submitting, setSubmitting] = useState(storedState.submitting);
+  const [error, setError] = useState(storedState.error);
+  const [conflictLocked, setConflictLocked] = useState(storedState.conflictLocked);
+  const [newAttemptRequired, setNewAttemptRequired] = useState(storedState.newAttemptRequired);
 
-  const videoRef = useRef(null);
-  const streamRef = useRef(null);
+  const submitInFlightRef = useRef(storedState.submitting);
+
+  useEffect(() => {
+    return subscribeToRegistrationAttempt((nextState) => {
+      if (nextState.form) setForm(nextState.form);
+      setCreatedMember(nextState.createdMember);
+      setSubmitting(nextState.submitting);
+      submitInFlightRef.current = nextState.submitting;
+      setError(nextState.error);
+      setConflictLocked(nextState.conflictLocked);
+      setNewAttemptRequired(nextState.newAttemptRequired);
+    });
+  }, []);
+
+  function clearAttemptState() {
+    updateRegistrationAttemptState({
+      attempt: null,
+      conflictLocked: false,
+      newAttemptRequired: false,
+      error: null,
+      generation: getRegistrationAttemptState().generation + 1,
+    });
+  }
 
   function handlePlanSelect(planName) {
-    const defaultAmount = PLAN_PRICES[planName] || 800;
-    setForm((prev) => ({
-      ...prev,
+    if (submitInFlightRef.current) return;
+    const defaultAmount = String(PLAN_PRICES[planName] || PLAN_PRICES.monthly);
+    const currentState = getRegistrationAttemptState();
+    const nextForm = {
+      ...form,
       plan: planName,
       amount: defaultAmount,
-    }));
+    };
+    setForm(nextForm);
+    updateRegistrationAttemptState({
+      form: nextForm,
+      newAttemptRequired: Boolean(currentState.attempt),
+      conflictLocked: false,
+      error: null,
+    });
   }
 
   function handleChange(e) {
+    if (submitInFlightRef.current) return;
     const { name, value } = e.target;
-    setForm((prev) => ({ ...prev, [name]: value }));
+    const nextForm = { ...form, [name]: value };
+    const currentState = getRegistrationAttemptState();
+    setForm(nextForm);
+    updateRegistrationAttemptState({
+      form: nextForm,
+      newAttemptRequired: Boolean(currentState.attempt),
+      conflictLocked: false,
+      error: null,
+    });
   }
 
-  function handlePhotoUpload(e) {
-    const file = e.target.files[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      setPhotoPreview(reader.result);
-    };
-    reader.readAsDataURL(file);
+  function handleClearPhotoUrl() {
+    if (submitInFlightRef.current) return;
+    const nextForm = { ...form, photoUrl: '' };
+    const currentState = getRegistrationAttemptState();
+    setForm(nextForm);
+    updateRegistrationAttemptState({
+      form: nextForm,
+      newAttemptRequired: Boolean(currentState.attempt),
+      conflictLocked: false,
+      error: null,
+    });
   }
-
-  async function startWebcam() {
-    setIsCameraActive(true);
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 320 } });
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-      }
-    } catch (err) {
-      console.error(err);
-      alert('Unable to access camera: ' + err.message);
-      setIsCameraActive(false);
-    }
-  }
-
-  function captureWebcamPhoto() {
-    if (!videoRef.current) return;
-    const canvas = document.createElement('canvas');
-    canvas.width = 300;
-    canvas.height = 300;
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(videoRef.current, 0, 0, 300, 300);
-    const dataUrl = canvas.toDataURL('image/jpeg');
-    setPhotoPreview(dataUrl);
-    stopWebcam();
-  }
-
-  function stopWebcam() {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop());
-      streamRef.current = null;
-    }
-    setIsCameraActive(false);
-  }
-
-  useEffect(() => {
-    return () => {
-      stopWebcam();
-    };
-  }, []);
 
   let previewSummary = null;
   let previewValidationError = null;
   if (form.joinDate) {
     try {
-      previewSummary = calculateRegistrationSummary({
+      previewSummary = calculateRegistrationCentsPreview({
         plan: form.plan,
         joinDate: form.joinDate,
-        amount: form.amount,
+        amountText: form.amount,
       });
     } catch (err) {
-      previewValidationError = err.message;
+      previewValidationError = t(memberRegistrationErrorKey(err));
     }
   }
   const previewExpiryDate = previewSummary?.expiryDate || null;
+  const previewPhotoUrl = getValidPreviewPhotoUrl(form.photoUrl);
 
   async function handleSubmit(e) {
     e.preventDefault();
-    setError(null);
-    setSubmitting(true);
+    if (submitInFlightRef.current) return;
+
+    let payload;
+    try {
+      const fullName = form.fullName.trim();
+      if (!fullName || fullName.length > 120) {
+        throw new ApiError('Member full name is invalid.', {
+          code: 'INVALID_REGISTRATION_INPUT',
+        });
+      }
+
+      if (!/^[0-9+\s().-]+$/.test(form.phone)) {
+        throw new ApiError('Member phone number is invalid.', {
+          code: 'INVALID_MEMBER_PHONE',
+        });
+      }
+      let normalizedPhone;
+      try {
+        normalizedPhone = requireValidEthiopianPhone(form.phone);
+      } catch (phoneError) {
+        throw new ApiError(phoneError.message, {
+          code: 'INVALID_MEMBER_PHONE',
+        });
+      }
+
+      const photoUrl = normalizeRegistrationPhotoUrl(form.photoUrl);
+      const address = form.address.trim();
+      const emergencyContact = form.emergencyContact.trim();
+      if (address.length > 500 || emergencyContact.length > 500) {
+        throw new ApiError('Member contact details exceed maximum length.', {
+          code: 'INVALID_REGISTRATION_INPUT',
+        });
+      }
+
+      const amountCents = validateRegistrationAmountCents(
+        form.plan,
+        etbToCents(form.amount),
+      );
+      calculateRegistrationCentsPreview({
+        plan: form.plan,
+        joinDate: form.joinDate,
+        amountText: form.amount,
+      });
+
+      payload = {
+        fullName,
+        phone: normalizedPhone,
+        photoUrl,
+        address,
+        emergencyContact,
+        plan: form.plan,
+        joinDate: form.joinDate,
+        amountCents,
+        method: form.method,
+      };
+    } catch (err) {
+      updateRegistrationAttemptState({
+        error: memberRegistrationErrorKey(err),
+        conflictLocked: false,
+      });
+      return;
+    }
+
+    const payloadSignature = JSON.stringify(payload);
+    const currentAttempt = getRegistrationAttemptState().attempt;
+    if (getRegistrationAttemptState().newAttemptRequired) {
+      updateRegistrationAttemptState({
+        conflictLocked: true,
+        newAttemptRequired: true,
+        error: 'memberRegister.errors.registrationChanged',
+      });
+      return;
+    }
+    if (currentAttempt?.payloadSignature === payloadSignature) {
+      if (currentAttempt.conflictLocked) {
+        updateRegistrationAttemptState({
+          conflictLocked: true,
+          error: 'memberRegister.errors.idempotencyConflict',
+        });
+        return;
+      }
+    } else {
+      try {
+        const idempotencyKey = generateIdempotencyKey();
+        updateRegistrationAttemptState({
+          attempt: {
+            idempotencyKey,
+            payloadSignature,
+            conflictLocked: false,
+          },
+          newAttemptRequired: false,
+        });
+      } catch (err) {
+        updateRegistrationAttemptState({
+          error: memberRegistrationErrorKey(err),
+        });
+        return;
+      }
+    }
+
+    const activeAttempt = getRegistrationAttemptState().attempt;
+    const { idempotencyKey } = activeAttempt;
+    const generation = getRegistrationAttemptState().generation + 1;
+    updateRegistrationAttemptState({
+      generation,
+      submitting: true,
+      error: null,
+      conflictLocked: false,
+    });
+    submitInFlightRef.current = true;
 
     try {
-      const normalizedPhone = requireValidEthiopianPhone(form.phone);
-      const regSummary = calculateRegistrationSummary({
-        plan: form.plan,
-        joinDate: form.joinDate,
-        amount: form.amount,
+      const result = await registerMember(payload, { idempotencyKey });
+      if (generation !== getRegistrationAttemptState().generation) return;
+      updateRegistrationAttemptState({
+        attempt: null,
+        conflictLocked: false,
+        newAttemptRequired: false,
+        submitting: false,
+        createdMember: toMemberPresentation(result.member),
+        error: null,
       });
-
-      const newMember = await createMember({
-        fullName: form.fullName.trim(),
-        phone: normalizedPhone,
-        photoUrl: photoPreview,
-        plan: form.plan,
-        joinDate: form.joinDate,
-        amount: regSummary.amount,
-        method: form.method,
-        address: form.address,
-        emergencyContact: form.emergencyContact,
-      });
-      setCreatedMember(newMember);
+      submitInFlightRef.current = false;
     } catch (err) {
-      setError(err.message);
-    } finally {
-      setSubmitting(false);
+      if (generation !== getRegistrationAttemptState().generation) return;
+      const latestAttempt = getRegistrationAttemptState().attempt;
+      if (
+        err?.code === 'IDEMPOTENCY_CONFLICT'
+        && latestAttempt?.idempotencyKey === idempotencyKey
+      ) {
+        updateRegistrationAttemptState({
+          attempt: { ...latestAttempt, conflictLocked: true },
+          conflictLocked: true,
+        });
+      }
+      updateRegistrationAttemptState({
+        error: memberRegistrationErrorKey(err),
+        submitting: false,
+      });
+      submitInFlightRef.current = false;
     }
   }
 
@@ -168,10 +303,17 @@ export default function Register() {
           <h1 className="text-2xl font-black text-gym-text tracking-tight mb-1">
             {t('register.successTitle')}
           </h1>
-          <p className="text-xs md:text-sm text-gym-muted mb-6">
+          <p className="text-xs md:text-sm text-gym-muted mb-4">
             {t('register.successSub')}{' '}
             <strong className="font-mono text-amber-600 dark:text-amber-400 font-bold">{createdMember.memberId}</strong>
           </p>
+
+          <div
+            className="mb-6 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200"
+            role="status"
+          >
+            {t('memberRegister.serverSavedNotice')}
+          </div>
 
           <div className="flex justify-center mb-6">
             <MemberCard member={createdMember} showActions={true} />
@@ -179,10 +321,16 @@ export default function Register() {
 
           <div className="flex flex-wrap gap-2.5 justify-center mt-4 no-print">
             <button
+              type="button"
               onClick={() => {
                 setCreatedMember(null);
-                setForm(getInitialForm());
-                setPhotoPreview(null);
+                clearAttemptState();
+                const initialForm = getInitialForm();
+                setForm(initialForm);
+                updateRegistrationAttemptState({
+                  form: initialForm,
+                  createdMember: null,
+                });
               }}
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-rose-600 hover:from-amber-600 hover:to-rose-700 text-white text-xs md:text-sm font-black shadow-md transition-all focus:outline-none focus:ring-2 focus:ring-amber-500"
             >
@@ -190,6 +338,7 @@ export default function Register() {
               <span>{t('dashboard.newMember')}</span>
             </button>
             <button
+              type="button"
               onClick={() => window.print()}
               className="px-4 py-2.5 rounded-xl bg-gym-surface hover:bg-gym-hover border border-gym-border text-xs md:text-sm font-bold text-gym-text transition-all focus:outline-none focus:ring-2 focus:ring-amber-500 shadow-sm"
             >
@@ -203,11 +352,11 @@ export default function Register() {
 
   const isYearly = form.plan === 'yearly';
   const paymentBounds = getPaymentBounds({ plan: form.plan });
-  const balanceDue = previewSummary ? previewSummary.balanceDue : 0;
+  const balanceDueCents = previewSummary ? previewSummary.balanceDueCents : 0;
 
   return (
     <div className="p-4 md:p-8 max-w-4xl mx-auto">
-      <div className="mb-6">
+      <div className="mb-4">
         <h1 className="text-2xl md:text-3xl font-black text-gym-text tracking-tight">
           {t('register.title')}
         </h1>
@@ -216,10 +365,32 @@ export default function Register() {
         </p>
       </div>
 
+      <div
+        className="mb-6 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200"
+        role="note"
+      >
+        {t('memberRegister.serverNotice')}
+      </div>
+
       {error && (
-        <div className="bg-rose-500/15 border-2 border-rose-500 text-rose-800 dark:text-rose-200 rounded-2xl p-4 mb-6 flex items-center gap-3 text-xs md:text-sm font-bold shadow-sm">
-          <ShieldAlert size={20} className="text-rose-500 shrink-0" />
-          <span>{error}</span>
+        <div
+          role="alert"
+          className="bg-rose-500/15 border-2 border-rose-500 text-rose-800 dark:text-rose-200 rounded-2xl p-4 mb-6 flex flex-wrap items-center justify-between gap-3 text-xs md:text-sm font-bold shadow-sm"
+        >
+          <div className="flex items-center gap-3">
+            <ShieldAlert size={20} className="text-rose-500 shrink-0" />
+            <span>{t(error)}</span>
+          </div>
+          {(conflictLocked || newAttemptRequired) && (
+            <button
+              type="button"
+              onClick={clearAttemptState}
+              disabled={submitting}
+              className="rounded-xl border border-rose-500/60 bg-gym-surface px-3 py-1.5 text-xs font-bold text-gym-text hover:bg-gym-hover disabled:opacity-50"
+            >
+              {t('memberRegister.startNewAttempt')}
+            </button>
+          )}
         </div>
       )}
 
@@ -230,125 +401,119 @@ export default function Register() {
             1. {t('profile.personalDetails')}
           </h2>
 
-          {/* Photo Capture & Preview */}
+          {/* Optional HTTP(S) Photo URL & Preview */}
           <div>
-            <label className="text-xs font-bold text-gym-muted block mb-2">
-              {t('register.photoUpload')}
+            <label htmlFor="register-photo-url" className="text-xs font-bold text-gym-muted block mb-2">
+              {t('memberRegister.photoUrlLabel')}
             </label>
-            <div className="flex items-center gap-4">
-              <div className="w-20 h-20 rounded-xl bg-gym-surface border-2 border-dashed border-gym-border flex items-center justify-center overflow-hidden shrink-0 relative">
-                {photoPreview ? (
-                  <img src={photoPreview} alt="Preview" className="w-full h-full object-cover" />
+            <div className="flex items-start gap-3">
+              <div className="w-16 h-16 rounded-xl bg-gym-surface border-2 border-dashed border-gym-border flex items-center justify-center overflow-hidden shrink-0">
+                {previewPhotoUrl ? (
+                  <img src={previewPhotoUrl} alt="Preview" className="w-full h-full object-cover" />
                 ) : (
-                  <User size={28} className="text-gym-dim" />
+                  <User size={24} className="text-gym-dim" />
                 )}
               </div>
 
-              <div className="flex flex-col gap-1.5">
-                <div className="flex gap-2">
-                  <label className="cursor-pointer inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gym-surface hover:bg-gym-hover border border-gym-border text-xs font-bold text-gym-text transition-all focus:outline-none focus:ring-2 focus:ring-amber-500 shadow-sm">
-                    <Upload size={13} className="text-amber-500" />
-                    <span>{t('register.uploadFile')}</span>
-                    <input type="file" accept="image/*" onChange={handlePhotoUpload} className="hidden" />
-                  </label>
-
-                  {!isCameraActive ? (
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-2">
+                  <input
+                    id="register-photo-url"
+                    type="text"
+                    name="photoUrl"
+                    maxLength={2048}
+                    placeholder={t('memberRegister.photoUrlPlaceholder')}
+                    value={form.photoUrl}
+                    onChange={handleChange}
+                    disabled={submitting}
+                    className="w-full bg-gym-surface border border-gym-border focus:border-amber-500 focus:ring-2 focus:ring-amber-500/30 rounded-xl px-3.5 py-2 text-sm text-gym-text placeholder:text-gym-dim focus:outline-none transition-all disabled:opacity-60"
+                  />
+                  {form.photoUrl && (
                     <button
                       type="button"
-                      onClick={startWebcam}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gym-surface hover:bg-gym-hover border border-gym-border text-xs font-bold text-gym-text transition-all focus:outline-none focus:ring-2 focus:ring-amber-500 shadow-sm"
+                      onClick={handleClearPhotoUrl}
+                      disabled={submitting}
+                      aria-label={t('memberRegister.clearPhoto')}
+                      title={t('memberRegister.clearPhoto')}
+                      className="p-2 rounded-xl bg-gym-surface hover:bg-gym-hover border border-gym-border text-gym-muted hover:text-rose-500 transition-colors disabled:opacity-50 shrink-0"
                     >
-                      <Camera size={13} className="text-rose-500" />
-                      <span>{t('register.takePhoto')}</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={captureWebcamPhoto}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-bold text-white transition-all shadow-sm"
-                    >
-                      <span>{t('register.takePhoto')}</span>
+                      <X size={16} />
                     </button>
                   )}
                 </div>
-
-                {photoPreview && (
-                  <button
-                    type="button"
-                    onClick={() => setPhotoPreview(null)}
-                    className="text-[11px] text-gym-dim hover:text-rose-500 text-left transition-colors font-semibold"
-                  >
-                    {t('common.delete')}
-                  </button>
-                )}
+                <p className="mt-1 text-[11px] text-gym-muted">
+                  {t('memberRegister.photoUrlHelp')}
+                </p>
               </div>
             </div>
-
-            {/* Webcam Live Capture Box */}
-            {isCameraActive && (
-              <div className="mt-3 p-3 bg-gym-surface rounded-xl flex flex-col items-center gap-2 border border-gym-border">
-                <video ref={videoRef} autoPlay playsInline className="w-44 h-44 rounded-lg object-cover bg-black" />
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={captureWebcamPhoto}
-                    className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-bold text-white"
-                  >
-                    {t('register.takePhoto')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={stopWebcam}
-                    className="px-3 py-1 rounded-lg bg-gym-card hover:bg-gym-hover text-xs font-bold text-gym-muted"
-                  >
-                    {t('common.cancel')}
-                  </button>
-                </div>
-              </div>
-            )}
           </div>
 
           <div>
-            <label className="text-xs font-bold text-gym-muted block mb-1">
+            <label htmlFor="register-full-name" className="text-xs font-bold text-gym-muted block mb-1">
               {t('register.fullName')} *
             </label>
             <input
+              id="register-full-name"
               type="text"
               name="fullName"
+              maxLength={120}
               placeholder={t('register.fullNamePlaceholder')}
               value={form.fullName}
               onChange={handleChange}
               required
-              className="w-full bg-gym-surface border border-gym-border focus:border-amber-500 focus:ring-2 focus:ring-amber-500/30 rounded-xl px-3.5 py-2 text-sm text-gym-text placeholder:text-gym-dim focus:outline-none transition-all font-medium"
+              disabled={submitting}
+              className="w-full bg-gym-surface border border-gym-border focus:border-amber-500 focus:ring-2 focus:ring-amber-500/30 rounded-xl px-3.5 py-2 text-sm text-gym-text placeholder:text-gym-dim focus:outline-none transition-all font-medium disabled:opacity-60"
             />
           </div>
 
           <div>
-            <label className="text-xs font-bold text-gym-muted block mb-1">
+            <label htmlFor="register-phone" className="text-xs font-bold text-gym-muted block mb-1">
               {t('register.phone')} *
             </label>
             <input
+              id="register-phone"
               type="tel"
               name="phone"
               placeholder={t('register.phonePlaceholder')}
               value={form.phone}
               onChange={handleChange}
               required
-              className="w-full bg-gym-surface border border-gym-border focus:border-amber-500 focus:ring-2 focus:ring-amber-500/30 rounded-xl px-3.5 py-2 text-sm font-mono text-gym-text placeholder:text-gym-dim focus:outline-none transition-all font-bold"
+              disabled={submitting}
+              className="w-full bg-gym-surface border border-gym-border focus:border-amber-500 focus:ring-2 focus:ring-amber-500/30 rounded-xl px-3.5 py-2 text-sm font-mono text-gym-text placeholder:text-gym-dim focus:outline-none transition-all font-bold disabled:opacity-60"
             />
           </div>
 
           <div>
-            <label className="text-xs font-bold text-gym-muted block mb-1">
+            <label htmlFor="register-emergency-contact" className="text-xs font-bold text-gym-muted block mb-1">
               {t('register.emergencyContact')}
             </label>
             <input
+              id="register-emergency-contact"
               type="text"
               name="emergencyContact"
+              maxLength={500}
               placeholder={t('register.emergencyPlaceholder')}
               value={form.emergencyContact}
               onChange={handleChange}
-              className="w-full bg-gym-surface border border-gym-border focus:border-amber-500 focus:ring-2 focus:ring-amber-500/30 rounded-xl px-3.5 py-2 text-sm text-gym-text placeholder:text-gym-dim focus:outline-none transition-all"
+              disabled={submitting}
+              className="w-full bg-gym-surface border border-gym-border focus:border-amber-500 focus:ring-2 focus:ring-amber-500/30 rounded-xl px-3.5 py-2 text-sm text-gym-text placeholder:text-gym-dim focus:outline-none transition-all disabled:opacity-60"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="register-address" className="text-xs font-bold text-gym-muted block mb-1">
+              {t('register.address')}
+            </label>
+            <input
+              id="register-address"
+              type="text"
+              name="address"
+              maxLength={500}
+              placeholder={t('register.addressPlaceholder')}
+              value={form.address}
+              onChange={handleChange}
+              disabled={submitting}
+              className="w-full bg-gym-surface border border-gym-border focus:border-amber-500 focus:ring-2 focus:ring-amber-500/30 rounded-xl px-3.5 py-2 text-sm text-gym-text placeholder:text-gym-dim focus:outline-none transition-all disabled:opacity-60"
             />
           </div>
         </div>
@@ -370,6 +535,7 @@ export default function Register() {
                 price="800 ETB"
                 duration="30 Days"
                 isSelected={form.plan === 'monthly'}
+                disabled={submitting}
                 onClick={() => handlePlanSelect('monthly')}
               />
               <PlanCard
@@ -377,6 +543,7 @@ export default function Register() {
                 price="2,200 ETB"
                 duration="90 Days"
                 isSelected={form.plan === 'quarterly'}
+                disabled={submitting}
                 onClick={() => handlePlanSelect('quarterly')}
               />
               <PlanCard
@@ -385,28 +552,31 @@ export default function Register() {
                 duration="365 Days"
                 badge="Partial OK"
                 isSelected={form.plan === 'yearly'}
+                disabled={submitting}
                 onClick={() => handlePlanSelect('yearly')}
               />
             </div>
           </div>
 
           <div>
-            <label className="text-xs font-bold text-gym-muted block mb-1">
+            <label htmlFor="register-join-date" className="text-xs font-bold text-gym-muted block mb-1">
               {t('register.startDate')}
             </label>
             <input
+              id="register-join-date"
               type="date"
               name="joinDate"
               value={form.joinDate}
               onChange={handleChange}
               required
-              className="w-full bg-gym-surface border border-gym-border focus:border-amber-500 focus:ring-2 focus:ring-amber-500/30 rounded-xl px-3.5 py-2 text-sm text-gym-text focus:outline-none transition-all font-medium"
+              disabled={submitting}
+              className="w-full bg-gym-surface border border-gym-border focus:border-amber-500 focus:ring-2 focus:ring-amber-500/30 rounded-xl px-3.5 py-2 text-sm text-gym-text focus:outline-none transition-all font-medium disabled:opacity-60"
             />
           </div>
 
           <div>
             <div className="flex justify-between items-center mb-1">
-              <label className="text-xs font-bold text-gym-muted">
+              <label htmlFor="register-amount" className="text-xs font-bold text-gym-muted">
                 {t('register.amountPaid')} *
               </label>
               {!isYearly && (
@@ -416,27 +586,31 @@ export default function Register() {
               )}
             </div>
             <input
+              id="register-amount"
               type="number"
               name="amount"
               min={paymentBounds.min}
               max={paymentBounds.max}
-              step="any"
+              step="0.01"
               value={form.amount}
               onChange={handleChange}
               required
-              className="w-full bg-gym-surface border border-gym-border focus:border-amber-500 focus:ring-2 focus:ring-amber-500/30 rounded-xl px-3.5 py-2 text-sm font-mono font-black text-amber-600 dark:text-amber-400 focus:outline-none transition-all"
+              disabled={submitting}
+              className="w-full bg-gym-surface border border-gym-border focus:border-amber-500 focus:ring-2 focus:ring-amber-500/30 rounded-xl px-3.5 py-2 text-sm font-mono font-black text-amber-600 dark:text-amber-400 focus:outline-none transition-all disabled:opacity-60"
             />
           </div>
 
           <div>
-            <label className="text-xs font-bold text-gym-muted block mb-1">
+            <label htmlFor="register-method" className="text-xs font-bold text-gym-muted block mb-1">
               {t('register.paymentMethod')}
             </label>
             <select
+              id="register-method"
               name="method"
               value={form.method}
               onChange={handleChange}
-              className="w-full bg-gym-surface border border-gym-border focus:border-amber-500 focus:ring-2 focus:ring-amber-500/30 rounded-xl px-3.5 py-2 text-sm text-gym-text focus:outline-none transition-all font-medium"
+              disabled={submitting}
+              className="w-full bg-gym-surface border border-gym-border focus:border-amber-500 focus:ring-2 focus:ring-amber-500/30 rounded-xl px-3.5 py-2 text-sm text-gym-text focus:outline-none transition-all font-medium disabled:opacity-60"
             >
               <option value="cash">💵 {t('common.cash')}</option>
               <option value="mobile_money">📱 {t('common.mobileMoney')}</option>
@@ -449,7 +623,7 @@ export default function Register() {
             <div className="flex justify-between items-center mb-1">
               <span className="text-gym-muted">{t('common.endDate')}:</span>
               <strong className="text-emerald-600 dark:text-emerald-400 font-extrabold text-sm font-mono">
-                {previewExpiryDate ? format(previewExpiryDate, 'MMM d, yyyy') : '—'}
+                {previewExpiryDate ? formatLocalDate(previewExpiryDate, 'MMM d, yyyy') : '—'}
               </strong>
             </div>
 
@@ -459,9 +633,9 @@ export default function Register() {
               </div>
             )}
 
-            {!previewValidationError && isYearly && balanceDue > 0 && (
+            {!previewValidationError && isYearly && balanceDueCents > 0 && (
               <div className="text-amber-700 dark:text-amber-400 text-[11px] pt-2 border-t border-gym-border mt-2 font-medium">
-                ⚠️ Partial payment: Remaining balance of <strong>{balanceDue} ETB</strong>. Access is prorated to covered days.
+                ⚠️ Partial payment: Remaining balance of <strong>{formatCentsAsEtb(balanceDueCents)} ETB</strong>. Access is prorated to covered days.
               </div>
             )}
           </div>
@@ -479,11 +653,13 @@ export default function Register() {
   );
 }
 
-function PlanCard({ name, price, duration, badge, isSelected, onClick }) {
+function PlanCard({ name, price, duration, badge, isSelected, disabled, onClick }) {
   return (
-    <div
+    <button
+      type="button"
       onClick={onClick}
-      className={`p-3 rounded-xl border text-center transition-all cursor-pointer select-none relative ${
+      disabled={disabled}
+      className={`p-3 rounded-xl border text-center transition-all select-none relative disabled:opacity-60 ${
         isSelected
           ? 'bg-amber-500/15 border-amber-500 ring-1 ring-amber-500 text-gym-text shadow-sm'
           : 'bg-gym-surface border-gym-border text-gym-muted hover:border-gym-border/80 hover:bg-gym-hover'
@@ -499,6 +675,6 @@ function PlanCard({ name, price, duration, badge, isSelected, onClick }) {
         {price}
       </div>
       <div className="text-[10px] text-gym-dim">{duration}</div>
-    </div>
+    </button>
   );
 }

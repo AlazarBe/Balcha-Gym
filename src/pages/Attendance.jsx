@@ -1,10 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { getAttendanceByDate, checkOutAttendance } from '../api/client';
-import { useAuth } from '../context/authContext';
+import { getAttendanceByDateServer } from '../api/memberReadService';
+import {
+  checkOutAttendanceServer,
+  memberAttendanceMutationErrorKey,
+  subscribeToAttendanceUpdates,
+} from '../api/memberMutationService';
 import { exportAttendanceToCsv } from '../utils/exportCsv';
 import { toLocalDateKey } from '../utils/dateUtils';
-import { subscribeToStorageKeys } from '../utils/storageSync';
 import { format } from 'date-fns';
 import {
   Clock,
@@ -35,7 +38,6 @@ function getDefaultHistoricalCheckoutTime(checkIn) {
 
 export default function Attendance() {
   const { t } = useTranslation();
-  const { user } = useAuth();
   const [date, setDate] = useState(todayStr());
   const [records, setRecords] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -45,13 +47,22 @@ export default function Attendance() {
   const [historicalCheckoutTarget, setHistoricalCheckoutTarget] = useState(null);
   const [historicalCheckoutTime, setHistoricalCheckoutTime] = useState('20:00');
   const [reloadNonce, setReloadNonce] = useState(0);
+  const checkoutSubmissionRef = useRef({ attendanceId: null, inFlight: false });
 
   useEffect(() => {
     let active = true;
-    getAttendanceByDate(date)
+    getAttendanceByDateServer(date)
       .then((data) => {
         if (!active) return;
-        setRecords(data);
+        setRecords(data.map((record) => ({
+          ...record,
+          _id: record._id,
+          date: record.visitDate,
+          checkIn: record.checkInAt,
+          checkOut: record.checkOutAt,
+          memberName: record.memberName,
+          memberIdLabel: record.memberIdLabel,
+        })));
       })
       .catch((err) => {
         if (active) console.error(err);
@@ -64,11 +75,9 @@ export default function Attendance() {
     };
   }, [date, reloadNonce]);
 
-  useEffect(() => {
-    return subscribeToStorageKeys(['balcha_gym_attendance', 'balcha_gym_members'], () => {
-      setReloadNonce((n) => n + 1);
-    });
-  }, []);
+  useEffect(() => subscribeToAttendanceUpdates(() => {
+    setReloadNonce((n) => n + 1);
+  }), []);
 
   function handleDateChange(nextDate) {
     setLoading(true);
@@ -89,13 +98,30 @@ export default function Attendance() {
       return;
     }
 
+    if (
+      checkoutSubmissionRef.current.inFlight
+      && checkoutSubmissionRef.current.attendanceId === record._id
+    ) return;
+    checkoutSubmissionRef.current = { attendanceId: record._id, inFlight: true };
     try {
-      await checkOutAttendance(record._id, explicitTime, user);
+      let historicalCheckOutAt;
+      if (isHistorical) {
+        if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(explicitTime || '')) {
+          throw new Error('Enter a valid historical check-out time.');
+        }
+        historicalCheckOutAt = new Date(`${record.date}T${explicitTime}:00+03:00`).toISOString();
+        if (!Number.isFinite(Date.parse(historicalCheckOutAt))) {
+          throw new Error('Enter a valid historical check-out time.');
+        }
+      }
+      await checkOutAttendanceServer(record._id, historicalCheckOutAt);
       setHistoricalCheckoutTarget(null);
       setActionSuccess(`Checked out ${record.memberName} (${record.memberIdLabel}).`);
       setReloadNonce((n) => n + 1);
     } catch (err) {
-      setActionError(err.message);
+      setActionError(memberAttendanceMutationErrorKey(err) ? t(memberAttendanceMutationErrorKey(err)) : err.message);
+    } finally {
+      checkoutSubmissionRef.current = { attendanceId: null, inFlight: false };
     }
   }
 
@@ -280,7 +306,7 @@ export default function Attendance() {
                     {/* Plan */}
                     <td className="py-2.5 px-3">
                       <span className="px-2 py-0.5 rounded bg-gym-surface border border-gym-border text-[10px] font-bold uppercase text-gym-text">
-                        {r.plan}
+                        —
                       </span>
                     </td>
 

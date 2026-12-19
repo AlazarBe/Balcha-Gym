@@ -124,12 +124,20 @@ lockerAssignmentEventSchema.pre('insertMany', function rejectSuppliedTimestamps(
 lockerAssignmentEventSchema.pre('bulkWrite', rejectAppendOnlyMutation);
 
 lockerAssignmentEventSchema.index(
-  { member: 1, createdAt: -1 },
-  { name: 'locker_events_by_member_time' },
+  { member: 1, createdAt: -1, _id: -1 },
+  { name: 'locker_events_by_member_time_id' },
 );
 lockerAssignmentEventSchema.index(
-  { locker: 1, createdAt: -1 },
-  { name: 'locker_events_by_locker_time' },
+  { locker: 1, createdAt: -1, _id: -1 },
+  { name: 'locker_events_by_locker_time_id' },
+);
+lockerAssignmentEventSchema.index(
+  { locker: 1, slotNumber: 1, createdAt: -1, _id: -1 },
+  { name: 'locker_events_by_locker_slot_time_id' },
+);
+lockerAssignmentEventSchema.index(
+  { slotNumber: 1, createdAt: -1, _id: -1 },
+  { name: 'locker_events_by_slot_time_id' },
 );
 
 export const LockerAssignmentEvent = mongoose.models.LockerAssignmentEvent

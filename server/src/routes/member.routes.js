@@ -94,7 +94,6 @@ export function createMemberRouter({
   asyncRoute,
   bodyObject,
   allowFields,
-  requestObjectId,
   success,
 }) {
   const router = Router();
@@ -287,6 +286,7 @@ export function createMemberRouter({
     asyncRoute(async (req, res) => {
       const body = bodyObject(req);
       allowFields(body, ['reason']);
+      memberIdentifier(req.params.memberId);
       if (
         typeof body.reason !== 'string'
         || !body.reason.trim()
@@ -295,7 +295,7 @@ export function createMemberRouter({
         throw validationError('Archive reason is invalid.');
       }
       const result = await archiveMember({
-        memberId: requestObjectId(req.params.memberId, 'Member identifier'),
+        memberId: req.params.memberId,
         reason: body.reason,
         actorSessionToken: req.auth.sessionToken,
       });

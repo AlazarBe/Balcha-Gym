@@ -1,7 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { getMembers, getDashboardSummary, getPendingSmsMembers, autoDispatchSmsReminders, getSmsLogs, getSmsReminderPeriod } from '../api/client';
+import { getMemberById as getLegacyMemberById, getDashboardSummary, getPendingSmsMembers, autoDispatchSmsReminders, getSmsLogs, getSmsReminderPeriod } from '../api/client';
+import { subscribeToMemberArchiveUpdates } from '../api/memberMutationService.js';
+import { listMembers } from '../api/memberReadService.js';
+import { memberReadErrorKey, toMemberPresentation } from '../utils/memberPresentation.js';
 import { useAuth } from '../context/authContext';
 import { exportMembersToCsv } from '../utils/exportCsv';
 import { formatLocalDate } from '../utils/dateUtils';
@@ -33,17 +36,20 @@ import {
   FileText,
   X,
   Snowflake,
-  Archive,
 } from 'lucide-react';
+
+const MEMBER_PAGE_SIZE = 25;
 
 export default function Dashboard() {
   const { t, i18n } = useTranslation();
   const { isOwner, user } = useAuth();
-  const [members, setMembers] = useState([]);
+  const [memberPage, setMemberPage] = useState(null);
   const [summary, setSummary] = useState(null);
   const [activeTab, setActiveTab] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [loadingMoreKey, setLoadingMoreKey] = useState(null);
+  const [memberActionError, setMemberActionError] = useState(null);
+  const memberRequestGeneration = useRef(0);
 
   // Automated SMS Engine State
   const [pendingSmsMembers, setPendingSmsMembers] = useState([]);
@@ -58,31 +64,30 @@ export default function Dashboard() {
   const [showFinancialModal, setShowFinancialModal] = useState(false);
 
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [memberRetryNonce, setMemberRetryNonce] = useState(0);
+  const normalizedSearchQuery = searchQuery.trim();
+  const archivedFilter = activeTab === 'archived';
+  const memberQueryKey = JSON.stringify([archivedFilter, normalizedSearchQuery, memberRetryNonce]);
+  const hasCurrentMemberPage = memberPage?.key === memberQueryKey;
+  const members = hasCurrentMemberPage ? memberPage.members : [];
+  const nextMemberCursor = hasCurrentMemberPage ? memberPage.nextCursor : null;
+  const memberReadError = hasCurrentMemberPage ? memberPage.error : null;
+  const loading = !hasCurrentMemberPage;
+  const loadingMore = loadingMoreKey?.key === memberQueryKey
+    && loadingMoreKey.generation === memberRequestGeneration.current;
 
   useEffect(() => {
     let active = true;
-    const params = { q: searchQuery };
-    if (activeTab === 'active') params.status = 'active';
-    else if (activeTab === 'grace_period') params.status = 'grace_period';
-    else if (activeTab === 'frozen') params.status = 'frozen';
-    else if (activeTab === 'expired') params.status = 'expired';
-    else if (activeTab === 'archived') params.archivedOnly = true;
-    else if (activeTab === 'exp_5') params.window = 5;
-    else if (activeTab === 'exp_2') params.window = 2;
-    else if (activeTab === 'exp_0') params.window = 0;
-
     Promise.all([
       getDashboardSummary(),
       getPendingSmsMembers(),
       getSmsLogs(),
-      getMembers(params),
     ])
-      .then(([summaryData, pendingSms, logs, memberList]) => {
+      .then(([summaryData, pendingSms, logs]) => {
         if (!active) return;
         setSummary(summaryData);
         setPendingSmsMembers(pendingSms);
         setSmsLogs(logs);
-        setMembers(memberList);
         setSmsStorageError(false);
       })
       .catch((err) => {
@@ -90,15 +95,49 @@ export default function Dashboard() {
           console.error(err);
           if (err?.code === 'smsStorageUnavailable') setSmsStorageError(true);
         }
-      })
-      .finally(() => {
-        if (active) setLoading(false);
       });
 
     return () => {
       active = false;
     };
-  }, [activeTab, searchQuery, reloadNonce]);
+  }, [reloadNonce]);
+
+  useEffect(() => {
+    let active = true;
+    const generation = ++memberRequestGeneration.current;
+
+    listMembers({
+      isArchived: archivedFilter,
+      search: normalizedSearchQuery || undefined,
+      limit: MEMBER_PAGE_SIZE,
+    })
+      .then((page) => {
+        if (!active || generation !== memberRequestGeneration.current) return;
+        setMemberPage({
+          key: memberQueryKey,
+          members: page.members.map(toMemberPresentation),
+          nextCursor: page.nextCursor,
+          error: null,
+        });
+      })
+      .catch((error) => {
+        if (!active || generation !== memberRequestGeneration.current) return;
+        setMemberPage({
+          key: memberQueryKey,
+          members: [],
+          nextCursor: null,
+          error: memberReadErrorKey(error),
+        });
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [archivedFilter, normalizedSearchQuery, memberRetryNonce, memberQueryKey]);
+
+  useEffect(() => subscribeToMemberArchiveUpdates(() => {
+    setMemberRetryNonce((nonce) => nonce + 1);
+  }), []);
 
   useEffect(() => {
     return subscribeToStorageKeys(
@@ -137,10 +176,63 @@ export default function Dashboard() {
     }
   }
 
-  function handleExportCsv() {
-    if (!isOwner || members.length === 0) return;
+  async function handleLoadMoreMembers() {
+    if (!nextMemberCursor || loadingMore) return;
+    const generation = memberRequestGeneration.current;
+    setLoadingMoreKey({ key: memberQueryKey, generation });
     try {
-      exportMembersToCsv(members, activeTab, user);
+      const page = await listMembers({
+        isArchived: archivedFilter,
+        search: normalizedSearchQuery || undefined,
+        limit: MEMBER_PAGE_SIZE,
+        cursor: nextMemberCursor,
+      });
+      if (generation !== memberRequestGeneration.current) return;
+      setMemberPage((current) => (
+        current?.key === memberQueryKey
+          ? {
+              ...current,
+              members: [...current.members, ...page.members.map(toMemberPresentation)],
+              nextCursor: page.nextCursor,
+              error: null,
+            }
+          : current
+      ));
+    } catch (error) {
+      if (generation === memberRequestGeneration.current) {
+        setMemberPage((current) => (
+          current?.key === memberQueryKey
+            ? { ...current, error: memberReadErrorKey(error) }
+            : current
+        ));
+      }
+    } finally {
+      if (generation === memberRequestGeneration.current) setLoadingMoreKey(null);
+    }
+  }
+
+  async function handleOpenSms(member) {
+    setMemberActionError(null);
+    try {
+      const legacyMember = await getLegacyMemberById(member.memberId);
+      setSmsTargetMember(legacyMember);
+    } catch {
+      setMemberActionError(t('memberRead.legacySmsUnavailable'));
+    }
+  }
+
+  const displayedMembers = members.filter((member) => {
+    if (activeTab === 'all' || activeTab === 'archived') return true;
+    if (activeTab === 'exp_0') return member.daysLeft === 0;
+    if (activeTab === 'exp_2') return member.daysLeft === 2;
+    if (activeTab === 'exp_5') return member.daysLeft === 5;
+    return member.status === activeTab;
+  });
+
+  function handleExportCsv() {
+    if (!isOwner || displayedMembers.length === 0) return;
+    try {
+      exportMembersToCsv(displayedMembers, activeTab, user);
     } catch (err) {
       alert(err.message);
     }
@@ -176,7 +268,7 @@ export default function Dashboard() {
           {isOwner && (
             <button
               onClick={handleExportCsv}
-              disabled={members.length === 0}
+              disabled={displayedMembers.length === 0}
               className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-gym-surface hover:bg-gym-hover border border-gym-border text-xs md:text-sm font-bold text-gym-text transition-all focus:outline-none focus:ring-2 focus:ring-amber-500 shadow-sm disabled:opacity-50"
               title="Download currently filtered members spreadsheet"
             >
@@ -359,6 +451,12 @@ export default function Dashboard() {
 
       {/* Main Members Data Table Card */}
       <div className="bg-gym-card rounded-2xl border border-gym-border p-4 md:p-5 shadow-sm">
+        <p className="text-[11px] text-gym-muted mb-3">{t('memberRead.sourceNotice')}</p>
+        {!['all', 'archived'].includes(activeTab) && nextMemberCursor && (
+          <p className="mb-3 text-[11px] text-gym-muted" role="status">
+            {t('memberRead.statusFilterPaginationNote')}
+          </p>
+        )}
         {/* Table Filter Tabs & Search Bar */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-5">
           {/* Expiry Window Filter Pills */}
@@ -426,7 +524,7 @@ export default function Dashboard() {
             />
             <input
               type="text"
-              placeholder={t('common.search')}
+              placeholder={t('memberRead.searchPlaceholder')}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="w-full bg-gym-surface border border-gym-border focus:border-amber-500 focus:ring-2 focus:ring-amber-500/30 rounded-xl pl-9 pr-3 py-1.5 text-xs text-gym-text placeholder:text-gym-dim focus:outline-none transition-all font-medium"
@@ -435,6 +533,25 @@ export default function Dashboard() {
         </div>
 
         {/* Responsive Table */}
+        {memberReadError && (
+          <div className="mb-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300" role="alert">
+            <div className="flex items-center justify-between gap-3">
+              <span>{t(memberReadError)}</span>
+              <button
+                type="button"
+                onClick={() => setMemberRetryNonce((nonce) => nonce + 1)}
+                className="font-bold underline"
+              >
+                {t('memberRead.retry')}
+              </button>
+            </div>
+          </div>
+        )}
+        {memberActionError && (
+          <div className="mb-3 text-xs text-amber-700 dark:text-amber-300" role="status">
+            {memberActionError}
+          </div>
+        )}
         <div className="overflow-x-auto rounded-xl border border-gym-border bg-gym-card">
           <table className="w-full text-left text-xs border-collapse">
             <thead>
@@ -458,20 +575,28 @@ export default function Dashboard() {
                     </div>
                   </td>
                 </tr>
-              ) : members.length === 0 ? (
+              ) : memberReadError ? (
                 <tr>
                   <td colSpan={7} className="py-12 text-center text-gym-dim">
-                    {t('dashboard.noMembersFound')}
+                    {t('memberRead.listUnavailable')}
+                  </td>
+                </tr>
+              ) : displayedMembers.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-12 text-center text-gym-dim">
+                    {nextMemberCursor
+                      ? t('memberRead.noMatchingMembersPage')
+                      : t('dashboard.noMembersFound')}
                   </td>
                 </tr>
               ) : (
-                members.map((m) => {
+                displayedMembers.map((m) => {
                   const needsReminder =
                     getSmsReminderPeriod(m) !== null &&
                     isValidEthiopianPhone(m.phone);
 
                   return (
-                    <tr key={m._id} className="hover:bg-gym-surface/60 transition-colors">
+                    <tr key={m.memberId} className="hover:bg-gym-surface/60 transition-colors">
                       {/* Member Portrait + Name */}
                       <td className="py-3 px-4">
                         <div className="flex items-center gap-3">
@@ -482,7 +607,7 @@ export default function Dashboard() {
                           />
                           <div className="min-w-0">
                             <Link
-                              to={`/members/${m._id}`}
+                              to={`/members/${encodeURIComponent(m.memberId)}`}
                               className="font-extrabold text-gym-text hover:text-amber-500 transition-colors inline-flex items-center gap-1"
                             >
                               <span className="truncate">{m.fullName}</span>
@@ -491,12 +616,6 @@ export default function Dashboard() {
                             <div className="text-[10px] text-gym-dim">
                               {t('common.joined')} {formatLocalDate(m.joinDate, 'MMM d, yyyy')}
                             </div>
-                            {m.isArchived && m.archiveReason && (
-                              <div className="text-[10px] text-slate-400 flex items-center gap-1 mt-0.5 truncate max-w-[220px]" title={m.archiveReason}>
-                                <Archive size={10} className="shrink-0" />
-                                <span className="truncate">{t('sms.archived')} {m.archiveDateKey || ''}: {m.archiveReason}</span>
-                              </div>
-                            )}
                           </div>
                         </div>
                       </td>
@@ -558,7 +677,7 @@ export default function Dashboard() {
                         <div className="inline-flex items-center gap-1.5">
                           {needsReminder && (
                             <button
-                              onClick={() => setSmsTargetMember(m)}
+                              onClick={() => handleOpenSms(m)}
                               className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-[11px] font-bold text-amber-700 dark:text-amber-300 transition-all"
                               title={t('sms.modalTitle')}
                             >
@@ -568,7 +687,7 @@ export default function Dashboard() {
                           )}
 
                           <Link
-                            to={`/members/${m._id}`}
+                            to={`/members/${encodeURIComponent(m.memberId)}`}
                             className="inline-flex items-center px-2.5 py-1 rounded-lg bg-gym-surface hover:bg-gym-hover border border-gym-border text-[11px] font-bold text-gym-text transition-all focus:outline-none focus:ring-2 focus:ring-amber-500 shadow-sm"
                           >
                             {t('common.viewRenew')}
@@ -582,6 +701,19 @@ export default function Dashboard() {
             </tbody>
           </table>
         </div>
+        {nextMemberCursor && (
+          <div className="mt-4 flex justify-center">
+            <button
+              type="button"
+              onClick={handleLoadMoreMembers}
+              disabled={loadingMore}
+              className="inline-flex items-center gap-2 rounded-xl border border-gym-border bg-gym-surface px-4 py-2 text-xs font-bold text-gym-text disabled:opacity-50"
+            >
+              {loadingMore && <RefreshCw size={13} className="animate-spin" />}
+              {loadingMore ? t('memberRead.loadingMore') : t('memberRead.loadMore')}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* SMS Reminder Modal */}

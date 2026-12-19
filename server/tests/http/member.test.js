@@ -146,6 +146,11 @@ function assertSafeResponse(response, sessionToken) {
 function assertMemberDto(member) {
   assert.deepEqual(Object.keys(member).sort(), [
     'address',
+    'archiveDateKey',
+    'archiveHistory',
+    'archiveReason',
+    'archivedAt',
+    'archivedBy',
     'balanceDueCents',
     'emergencyContact',
     'expiryDate',
@@ -380,6 +385,7 @@ test('renews with Idempotency-Key and conflicts on changed payload or method pre
 
   assert.equal(first.status, 200, JSON.stringify(first.body));
   assert.deepEqual(replay.body, first.body);
+  assert.match(first.body.data.businessDate, /^\d{4}-\d{2}-\d{2}$/);
   assertMemberDto(first.body.data.member);
   assert.equal(changedMethodPresence.status, 409);
   assert.equal(changedMethodPresence.body.error.code, 'IDEMPOTENCY_CONFLICT');
@@ -407,18 +413,33 @@ test('archive remains compatible and restore does not reassign released lockers'
   );
   assert.equal(assignment.status, 201);
 
+  const deniedArchive = await mutation(
+    receptionist,
+    'post',
+    `/api/members/${member.memberId}/archive`,
+    { reason: 'Member request' },
+  );
+  assert.equal(deniedArchive.status, 403);
+  assert.equal(deniedArchive.body.error.code, 'NOT_AUTHORIZED');
+
   const archived = await mutation(
     owner,
     'post',
-    `/api/members/${member._id}/archive`,
+    `/api/members/${member.memberId}/archive`,
     { reason: 'Member request' },
   );
   assert.equal(archived.status, 200, JSON.stringify(archived.body));
   assert.equal(archived.body.data.memberId, String(member._id));
+  assert.equal(archived.body.data.publicMemberId, member.memberId);
   assert.equal(archived.body.data.isArchived, true);
   assert.match(archived.body.data.archiveDateKey, /^\d{4}-\d{2}-\d{2}$/);
   assert.equal(archived.body.data.memberVersion, 2);
   assert.equal(archived.body.data.releasedSlots, 1);
+  const archivedRecord = await owner.agent.get(`/api/members/${member.memberId}`);
+  assert.equal(archivedRecord.body.data.isArchived, true);
+  assert.equal(archivedRecord.body.data.archiveReason, 'Member request');
+  assert.equal(archivedRecord.body.data.archiveHistory[0].action, 'archived');
+  assert.equal(archivedRecord.body.data.archiveHistory[0].reason, 'Member request');
 
   const deniedRestore = await mutation(
     receptionist,
@@ -439,6 +460,10 @@ test('archive remains compatible and restore does not reassign released lockers'
   assertMemberDto(restored.body.data);
   assert.equal(restored.body.data.isArchived, false);
   assert.equal(restored.body.data.expiryDate, member.expiryDate);
+  assert.equal(restored.body.data.archiveDateKey, null);
+  assert.equal(restored.body.data.archiveReason, null);
+  assert.equal(restored.body.data.archiveHistory[0].action, 'restored');
+  assert.equal(restored.body.data.archiveHistory[1].action, 'archived');
   const storedLocker = await Locker.findById(locker._id).lean();
   assert.equal(storedLocker.slots[1].member, null);
   assert.equal(await MemberAuditEvent.countDocuments({

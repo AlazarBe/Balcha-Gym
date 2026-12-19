@@ -1261,7 +1261,23 @@ test('rejects invalid unfreeze dates without changing state and permits legacy r
     }),
     (error) => error.code === 'INVALID_INPUT',
   );
-  assert.equal((await Member.findById(member._id).lean()).freezeState.frozenDateKey, '2026-12-10');
+  const futureUnfreezeDate = shiftDateOnly(currentAddisDateOnly(), 10);
+  await assert.rejects(
+    unfreezeMember({
+      actorSessionToken: owner.sessionToken,
+      memberId: member.memberId,
+      date: futureUnfreezeDate,
+    }),
+    (error) => error.code === 'INVALID_INPUT'
+      && error.message === 'Unfreeze date cannot be later than today.',
+  );
+  const stillFrozen = await Member.findById(member._id).lean();
+  assert.equal(stillFrozen.freezeState.frozenDateKey, '2026-12-10');
+  assert.equal(stillFrozen.freezeHistory.length, 0);
+  assert.equal(
+    await MemberAuditEvent.countDocuments({ member: member._id, action: 'member.unfrozen' }),
+    0,
+  );
   assert.equal(frozen.freezeHistory.length, 0);
 
   await Member.collection.updateOne({ _id: member._id }, { $set: { isFrozen: true } });
@@ -1947,6 +1963,7 @@ test('records the exact Member versions, Payment snapshots, and one renewal audi
     expiryDate: '2030-01-31',
     balanceDueCents: 25_000,
   });
+  const expectedBusinessDate = currentAddisDateOnly();
   const before = new Date();
   const response = await renewMember(renewInput(actor.sessionToken, member, {
     plan: 'yearly',
@@ -1961,6 +1978,8 @@ test('records the exact Member versions, Payment snapshots, and one renewal audi
     MemberIdempotency.findOne({ operation: 'member.renew' }).lean(),
   ]);
   assert.equal(storedMember.__v, member.__v + 1);
+  assert.equal(response.businessDate, expectedBusinessDate);
+  assert.equal(record.responseSnapshot.businessDate, expectedBusinessDate);
   assert.equal(response.member.memberVersion, storedMember.__v);
   assert.equal(event.memberVersionBefore, member.__v);
   assert.equal(event.memberVersionAfter, storedMember.__v);
@@ -2009,6 +2028,7 @@ test('replays the same renewal idempotently and conflicts on changed payload or 
     idempotencyKey: input.idempotencyKey.toLowerCase(),
   });
   assert.deepEqual(replay, first);
+  assert.equal(replay.businessDate, first.businessDate);
   assert.equal(first.payment.method, 'cash');
 
   for (const changed of [{ amountCents: 80_001 }, { method: 'cash' }]) {
@@ -2026,6 +2046,55 @@ test('replays the same renewal idempotently and conflicts on changed payload or 
   assert.equal(await Payment.countDocuments({}), 1);
   assert.equal(await MemberAuditEvent.countDocuments({ action: 'member.renewed' }), 1);
   assert.equal(await MemberIdempotency.countDocuments({ operation: 'member.renew' }), 1);
+});
+
+test('preserves calculation date and installment eligibility across Addis midnight and replay', async (t) => {
+  const actor = await createStaffSession();
+  const member = await createMemberFixture(1, {
+    plan: 'yearly',
+    expiryDate: '2026-12-12',
+    balanceDueCents: 120_000,
+    historicalUnpaidDebtCents: 0,
+  });
+  const input = renewInput(actor.sessionToken, member, {
+    idempotencyKey: randomUUID(),
+    plan: 'yearly',
+    amountCents: 50_000,
+  });
+  const beforeMidnight = new Date('2026-12-15T20:59:59.000Z');
+  const afterMidnight = new Date('2026-12-15T21:00:01.000Z');
+  const createdAtPath = Payment.schema.path('createdAt');
+  const originalCreatedAtDefault = createdAtPath.defaultValue;
+
+  t.mock.timers.enable({ apis: ['Date'], now: beforeMidnight });
+  createdAtPath.defaultValue = () => {
+    t.mock.timers.setTime(afterMidnight.getTime());
+    return new Date(afterMidnight.getTime());
+  };
+  try {
+    const first = await renewMember(input);
+    assert.equal(first.businessDate, '2026-12-15');
+    assert.equal(first.payment.createdAt.toISOString(), '2026-12-15T21:00:01.000Z');
+    assert.equal(first.payment.isInstallment, true);
+    assert.equal(first.member.expiryDate, '2026-12-12');
+
+    const stored = await MemberIdempotency.findOne({
+      operation: 'member.renew',
+    }).lean();
+    assert.equal(stored.responseSnapshot.businessDate, '2026-12-15');
+
+    t.mock.timers.setTime(new Date('2026-12-16T22:00:00.000Z').getTime());
+    const replay = await renewMember(input);
+    assert.deepEqual(replay, first);
+    assert.equal(await Payment.countDocuments({ member: member._id }), 1);
+    assert.equal(await MemberAuditEvent.countDocuments({
+      member: member._id,
+      action: 'member.renewed',
+    }), 1);
+  } finally {
+    createdAtPath.defaultValue = originalCreatedAtDefault;
+    t.mock.timers.reset();
+  }
 });
 
 test('returns the established not-found error, scopes renewal keys by actor, and authenticates before replay', async () => {
@@ -2557,6 +2626,11 @@ test('Member and Payment reads return only explicit allowlisted DTO fields', asy
 
   assert.deepEqual(Object.keys(member).sort(), [
     'address',
+    'archiveDateKey',
+    'archiveHistory',
+    'archiveReason',
+    'archivedAt',
+    'archivedBy',
     'balanceDueCents',
     'emergencyContact',
     'expiryDate',

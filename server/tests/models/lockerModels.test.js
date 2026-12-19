@@ -287,6 +287,35 @@ test('prevents ordinary document, query, and bulk mutations of events', async ()
   assert.equal(unchanged.action, 'assigned');
 });
 
+test('indexes Locker event filters with deterministic chronological cursor keys', async () => {
+  const indexes = new Map(
+    (await LockerAssignmentEvent.collection.listIndexes().toArray())
+      .map(({ name, key }) => [name, key]),
+  );
+  assert.deepEqual(indexes.get('locker_events_by_member_time_id'), {
+    member: 1,
+    createdAt: -1,
+    _id: -1,
+  });
+  assert.deepEqual(indexes.get('locker_events_by_locker_time_id'), {
+    locker: 1,
+    createdAt: -1,
+    _id: -1,
+  });
+  assert.deepEqual(indexes.get('locker_events_by_locker_slot_time_id'), {
+    locker: 1,
+    slotNumber: 1,
+    createdAt: -1,
+    _id: -1,
+  });
+  assert.deepEqual(indexes.get('locker_events_by_slot_time_id'), {
+    slotNumber: 1,
+    createdAt: -1,
+    _id: -1,
+  });
+  assert.equal(indexes.has('locker_events_global_time'), false);
+});
+
 test('exports both models through the existing registry', () => {
   assert.equal(modelRegistry.Locker, Locker);
   assert.equal(modelRegistry.LockerAssignmentEvent, LockerAssignmentEvent);

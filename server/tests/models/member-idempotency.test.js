@@ -590,8 +590,37 @@ test('allows key-hash reuse by another actor or operation', async () => {
   }));
   const otherOperation = await MemberIdempotency.create(validRecord({
     operation: 'member.renew',
+    responseSnapshot: {
+      ...validRecord().responseSnapshot,
+      businessDate: '2026-06-15',
+    },
   }));
 
   assert.equal(otherActor.keyHash, record.keyHash);
   assert.equal(otherOperation.keyHash, record.keyHash);
+});
+
+test('requires a valid businessDate in renewal idempotency response snapshots', async () => {
+  const responseSnapshot = {
+    ...validRecord().responseSnapshot,
+    businessDate: '2026-06-15',
+  };
+  const record = await MemberIdempotency.create(validRecord({
+    operation: 'member.renew',
+    responseSnapshot,
+  }));
+  assert.equal(record.responseSnapshot.businessDate, '2026-06-15');
+
+  for (const businessDate of [undefined, '2026-02-30', '2026-6-15']) {
+    const invalidSnapshot = { ...responseSnapshot };
+    if (businessDate === undefined) delete invalidSnapshot.businessDate;
+    else invalidSnapshot.businessDate = businessDate;
+    await assertInvalidRecord(
+      validRecord({
+        operation: 'member.renew',
+        responseSnapshot: invalidSnapshot,
+      }),
+      /businessDate/i,
+    );
+  }
 });

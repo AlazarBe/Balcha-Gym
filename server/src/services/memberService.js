@@ -39,12 +39,21 @@ const MEMBER_READ_FIELDS = [
   'balanceDueCents',
   'historicalUnpaidDebtCents',
   'isArchived',
+  'archivedAt',
+  'archiveDateKey',
+  'archiveReason',
+  'archivedBy',
+  'archiveHistory',
   'freezeState',
   'freezeHistory',
   'needsFreezeHistoryReview',
   'freezeHistoryReviewReason',
   'isFrozen',
 ].join(' ');
+const MEMBER_LIST_FIELDS = MEMBER_READ_FIELDS
+  .split(' ')
+  .filter((field) => field !== 'archiveHistory')
+  .join(' ');
 const PAYMENT_READ_FIELDS = [
   '_id',
   'amountCents',
@@ -396,6 +405,15 @@ function returnStoredResponse(record, requestFingerprint, operationName = 'regis
       'IDEMPOTENCY_STATE_INVALID',
     );
   }
+  if (
+    operationName === RENEWAL_OPERATION_NAME
+    && !isValidDateOnly(record.responseSnapshot.businessDate)
+  ) {
+    throw serviceUnavailable(
+      'The original renewal business date is unavailable for this completed attempt.',
+      'RENEWAL_BUSINESS_DATE_UNAVAILABLE',
+    );
+  }
   return structuredClone(record.responseSnapshot);
 }
 
@@ -433,6 +451,16 @@ function memberResponse(member) {
     balanceDueCents: member.balanceDueCents,
     historicalUnpaidDebtCents: member.historicalUnpaidDebtCents,
     isArchived: member.isArchived,
+    archivedAt: safeDate(member.archivedAt),
+    archiveDateKey: safeDateKey(member.archiveDateKey),
+    archiveReason: typeof member.archiveReason === 'string'
+      && member.archiveReason.length <= 500
+      ? member.archiveReason
+      : null,
+    archivedBy: actorSnapshotResponse(member.archivedBy),
+    archiveHistory: Array.isArray(member.archiveHistory)
+      ? member.archiveHistory.map(archiveHistoryResponse)
+      : [],
     isFrozen,
     freezeState,
     freezeHistory,
@@ -483,6 +511,20 @@ function freezeHistoryResponse(entry) {
     requiresFreezeReview: entry.requiresFreezeReview === true,
     recoveryNote: typeof entry.recoveryNote === 'string' && entry.recoveryNote.length <= 500
       ? entry.recoveryNote
+      : null,
+  };
+}
+
+function archiveHistoryResponse(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  return {
+    id: typeof entry.id === 'string' && entry.id.length <= 128 ? entry.id : null,
+    action: ['archived', 'restored'].includes(entry.action) ? entry.action : null,
+    at: safeDate(entry.at),
+    dateKey: safeDateKey(entry.dateKey),
+    by: actorSnapshotResponse(entry.by),
+    reason: typeof entry.reason === 'string' && entry.reason.length <= 500
+      ? entry.reason
       : null,
   };
 }
@@ -1415,7 +1457,7 @@ function calculateRenewal(member, input, todayDateOnly) {
   };
 }
 
-async function createRenewal(input, actor, transaction) {
+async function createRenewal(input, actor, transaction, getOperationBusinessDate) {
   const member = await Member.findOne(input.identifier)
     .read('primary')
     .session(transaction)
@@ -1434,7 +1476,7 @@ async function createRenewal(input, actor, transaction) {
   }
   assertMemberVersion(member);
 
-  const todayDateOnly = currentAddisDateOnly();
+  const todayDateOnly = getOperationBusinessDate();
   const renewal = calculateRenewal(member, input, todayDateOnly);
   const memberVersionAfter = member.__v + 1;
   const updateResult = await Member.updateOne(
@@ -1508,6 +1550,7 @@ async function createRenewal(input, actor, transaction) {
   }], { session: transaction });
 
   const responseSnapshot = {
+    businessDate: todayDateOnly,
     member: memberResponse({
       ...member,
       plan: input.plan,
@@ -1535,6 +1578,13 @@ async function createRenewal(input, actor, transaction) {
 export async function renewMember(input) {
   const renewal = validateRenewalInput(input);
   await initializeMemberModels();
+  let operationBusinessDate;
+  const getOperationBusinessDate = () => {
+    if (operationBusinessDate === undefined) {
+      operationBusinessDate = currentAddisDateOnly();
+    }
+    return operationBusinessDate;
+  };
 
   try {
     return await withAuthenticationTransaction(async (transaction) => {
@@ -1551,7 +1601,7 @@ export async function renewMember(input) {
           RENEWAL_OPERATION_NAME,
         );
       }
-      return createRenewal(renewal, actor, transaction);
+      return createRenewal(renewal, actor, transaction, getOperationBusinessDate);
     });
   } catch (error) {
     if (isIdempotencyScopeDuplicate(error)) {
@@ -1663,6 +1713,14 @@ export async function restoreMember(input) {
     return memberResponse({
       ...member,
       isArchived: false,
+      archivedAt: null,
+      archiveDateKey: null,
+      archiveReason: null,
+      archivedBy: null,
+      archiveHistory: [
+        historyEntry,
+        ...(Array.isArray(member.archiveHistory) ? member.archiveHistory : []),
+      ],
       __v: memberVersionAfter,
     });
   });
@@ -1923,8 +1981,12 @@ export async function unfreezeMember(input) {
     }
 
     const operationAt = new Date();
-    const dateKey = values.date ?? toAddisDateKey(operationAt);
+    const todayDateKey = toAddisDateKey(operationAt);
+    const dateKey = values.date ?? todayDateKey;
     const frozenDateKey = member.freezeState.frozenDateKey;
+    if (dateKey > todayDateKey) {
+      throw invalidInput('Unfreeze date cannot be later than today.');
+    }
     if (dateKey < frozenDateKey) {
       throw invalidInput('Unfreeze date cannot be earlier than the freeze date.');
     }
@@ -2222,7 +2284,7 @@ export async function listMembers(input) {
 
   return withMemberReadTransaction(values.actorSessionToken, async (transaction) => {
     const rows = await Member.find(queryFilter)
-      .select(MEMBER_READ_FIELDS)
+      .select(MEMBER_LIST_FIELDS)
       .read('primary')
       .session(transaction)
       .sort({ memberSequence: sortDirection })

@@ -15,6 +15,8 @@ import {
   archiveMember,
   assignMemberToLocker,
   createLocker,
+  getLockerAssignmentHistory,
+  listLockers,
   LockerServiceError,
   releaseLockerSlot,
   reassignMemberLocker,
@@ -116,6 +118,16 @@ function rawSlots() {
     slotNumber: index + 1,
     member: null,
   }));
+}
+
+function archivedMemberDetails(actor) {
+  return {
+    isArchived: true,
+    archivedAt: new Date('2026-12-01T00:00:00.000Z'),
+    archiveDateKey: '2026-12-01',
+    archiveReason: 'Archived test fixture',
+    archivedBy: { id: String(actor._id), name: actor.name, role: actor.role },
+  };
 }
 
 async function createPayment(member) {
@@ -1165,4 +1177,601 @@ test('concurrent assignments of one Member commit at most one assignment', async
   assert.equal(storedMember.__v, 1);
   assert.equal(assignments.length, 1);
   assert.equal(events.length, 1);
+});
+
+test('lists Lockers with four ordered slots, derived counts, safe Member DTOs, and keyset pages', async () => {
+  const receptionist = await createStaff('receptionist');
+  const member = await createMember({
+    phone: '0791234567',
+    normalizedPhone: '0791234567',
+    address: 'Private address',
+    emergencyContact: 'Private contact',
+    balanceDueCents: 900,
+  });
+  const firstLocker = await createLockerRecord(receptionist, 1201);
+  await createLockerRecord(receptionist, 1202);
+  await assignMemberToLocker({
+    lockerNumber: firstLocker.number,
+    slotNumber: 3,
+    memberId: member._id,
+    actorSessionToken: receptionist.sessionToken,
+  });
+  await Locker.collection.updateOne(
+    { _id: firstLocker._id },
+    { $set: { slots: [...rawSlots()].reverse().map((slot) => (
+      slot.slotNumber === 3 ? { ...slot, member: member._id } : slot
+    )) } },
+  );
+  const sourceBefore = await Locker.collection.find({}).sort({ number: 1 }).toArray();
+  const memberBeforeRead = await Member.collection.findOne({ _id: member._id });
+  const anomalyCountBefore = await LockerAnomalyReview.countDocuments({});
+
+  const firstPage = await listLockers({
+    actorSessionToken: receptionist.sessionToken,
+    limit: 1,
+  });
+  assert.equal(firstPage.pageSize, 1);
+  assert.equal(firstPage.lockers.length, 1);
+  assert.equal(firstPage.lockers[0].number, 1201);
+  assert.equal(firstPage.lockers[0].status, 'normal');
+  assert.equal(firstPage.lockers[0].occupiedCount, 1);
+  assert.equal(firstPage.lockers[0].availableCount, 3);
+  assert.equal(firstPage.lockers[0].reviewRequiredCount, 0);
+  assert.deepEqual(firstPage.lockers[0].slots.map(({ slotNumber }) => slotNumber), [1, 2, 3, 4]);
+  assert.equal(firstPage.lockers[0].slots[2].status, 'occupied');
+  assert.deepEqual(firstPage.lockers[0].slots[2].member, {
+    id: String(member._id),
+    memberId: member.memberId,
+    fullName: member.fullName,
+    photoUrl: null,
+  });
+  assert.deepEqual(
+    Object.keys(firstPage.lockers[0]).sort(),
+    ['id', 'number', 'status', 'occupiedCount', 'availableCount', 'reviewRequiredCount', 'slots'].sort(),
+  );
+  assert.deepEqual(
+    Object.keys(firstPage.lockers[0].slots[2].member).sort(),
+    ['id', 'memberId', 'fullName', 'photoUrl'].sort(),
+  );
+  assert.ok(firstPage.nextCursor);
+
+  const secondPage = await listLockers({
+    actorSessionToken: receptionist.sessionToken,
+    limit: 1,
+    cursor: firstPage.nextCursor,
+  });
+  assert.equal(secondPage.lockers[0].number, 1202);
+  assert.equal(secondPage.previousCursor !== null, true);
+  const maximumPage = await listLockers({
+    actorSessionToken: receptionist.sessionToken,
+    limit: 100,
+  });
+  assert.equal(maximumPage.pageSize, 100);
+  assert.equal(maximumPage.lockers.length, 2);
+
+  const previousPage = await listLockers({
+    actorSessionToken: receptionist.sessionToken,
+    limit: 1,
+    cursor: secondPage.previousCursor,
+  });
+  assert.equal(previousPage.lockers[0].number, 1201);
+  await assert.rejects(
+    listLockers({
+      actorSessionToken: receptionist.sessionToken,
+      limit: 1,
+      cursor: 'not-a-cursor',
+    }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+  await assert.rejects(
+    listLockers({ actorSessionToken: receptionist.sessionToken, limit: 101 }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+
+  const sourceAfter = await Locker.collection.find({}).sort({ number: 1 }).toArray();
+  const memberAfterRead = await Member.collection.findOne({ _id: member._id });
+  assert.deepEqual(sourceAfter, sourceBefore);
+  assert.deepEqual(memberAfterRead, memberBeforeRead);
+  assert.equal(await LockerAnomalyReview.countDocuments({}), anomalyCountBefore);
+});
+
+test('lists malformed Locker numbers as review-required with stable cursor pages', async () => {
+  const receptionist = await createStaff('receptionist');
+  await createLockerRecord(receptionist, 1501);
+  await createLockerRecord(receptionist, 1502);
+  const malformedLockerId = new mongoose.Types.ObjectId();
+  await Locker.collection.insertOne({
+    _id: malformedLockerId,
+    number: 'not-a-number',
+    capacity: 4,
+    slots: rawSlots(),
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+  const anomalyCountBefore = await LockerAnomalyReview.countDocuments({});
+  const malformedNumbers = [
+    { label: 'missing', update: { $unset: { number: '' } } },
+    { label: 'null', update: { $set: { number: null } } },
+    { label: 'non-numeric', update: { $set: { number: 'not-a-number' } } },
+    { label: 'non-finite', update: { $set: { number: Number.POSITIVE_INFINITY } } },
+    { label: 'fractional', update: { $set: { number: 1501.5 } } },
+    {
+      label: 'outside the safe integer range',
+      update: { $set: { number: Number.MAX_SAFE_INTEGER + 1 } },
+    },
+  ];
+
+  for (const { label, update } of malformedNumbers) {
+    await Locker.collection.updateOne({ _id: malformedLockerId }, update);
+    const sourceBefore = await Locker.collection.find({}).sort({ _id: 1 }).toArray();
+    const firstPage = await listLockers({
+      actorSessionToken: receptionist.sessionToken,
+      limit: 1,
+    });
+
+    assert.equal(firstPage.lockers[0].number, null, label);
+    assert.equal(firstPage.lockers[0].status, 'review_required', label);
+    assert.equal(firstPage.lockers[0].availableCount, 0, label);
+    assert.equal(firstPage.lockers[0].reviewRequiredCount, 4, label);
+    assert.ok(firstPage.lockers[0].slots.every(
+      ({ status }) => status === 'review_required',
+    ), label);
+    assert.ok(firstPage.nextCursor, label);
+
+    const secondPage = await listLockers({
+      actorSessionToken: receptionist.sessionToken,
+      limit: 1,
+      cursor: firstPage.nextCursor,
+    });
+    assert.equal(secondPage.lockers[0].number, 1501, label);
+    assert.ok(secondPage.nextCursor, label);
+    const thirdPage = await listLockers({
+      actorSessionToken: receptionist.sessionToken,
+      limit: 1,
+      cursor: secondPage.nextCursor,
+    });
+    assert.equal(thirdPage.lockers[0].number, 1502, label);
+
+    if (label === 'missing') {
+      const previousPage = await listLockers({
+        actorSessionToken: receptionist.sessionToken,
+        limit: 1,
+        cursor: secondPage.previousCursor,
+      });
+      assert.equal(previousPage.lockers[0].number, null);
+      assert.equal(previousPage.lockers[0].status, 'review_required');
+    }
+
+    const sourceAfter = await Locker.collection.find({}).sort({ _id: 1 }).toArray();
+    assert.deepEqual(sourceAfter, sourceBefore, label);
+    assert.equal(await LockerAnomalyReview.countDocuments({}), anomalyCountBefore, label);
+  }
+});
+
+test('validates BSON Locker numbers exactly and paginates invalid and valid buckets in order', async () => {
+  const owner = await createStaff();
+  await createLockerRecord(owner, 1501);
+  await createLockerRecord(owner, 1502);
+  const rawLocker = (id, number) => ({
+    _id: new mongoose.Types.ObjectId(id),
+    ...(number === undefined ? {} : { number }),
+    capacity: 4,
+    slots: rawSlots(),
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+  const invalidLockers = [
+    rawLocker('000000000000000000000004', 'invalid'),
+    rawLocker(
+      '000000000000000000000001',
+      mongoose.mongo.Decimal128.fromString('9007199254740990.5'),
+    ),
+    rawLocker('000000000000000000000003', undefined),
+    rawLocker('000000000000000000000002', 1501.5),
+  ];
+  await Locker.collection.insertMany(invalidLockers);
+  await Locker.collection.insertMany([
+    rawLocker('000000000000000000000015', new mongoose.mongo.Int32(1503)),
+    rawLocker('000000000000000000000016', mongoose.mongo.Long.fromString('1504')),
+    rawLocker('000000000000000000000017', new mongoose.mongo.Double(1505)),
+    rawLocker(
+      '000000000000000000000018',
+      mongoose.mongo.Decimal128.fromString('1506.0'),
+    ),
+  ]);
+  const sourceBefore = await Locker.collection.find({}).sort({ _id: 1 }).toArray();
+  const anomalyCountBefore = await LockerAnomalyReview.countDocuments({});
+  const expectedInvalidIds = [
+    '000000000000000000000001',
+    '000000000000000000000002',
+    '000000000000000000000003',
+    '000000000000000000000004',
+  ];
+  const ownerToken = owner.sessionToken;
+  let cursor;
+
+  for (const id of expectedInvalidIds) {
+    const page = await listLockers({
+      actorSessionToken: ownerToken,
+      limit: 1,
+      ...(cursor ? { cursor } : {}),
+    });
+    const [locker] = page.lockers;
+    assert.equal(locker.id, id);
+    assert.equal(locker.number, null);
+    assert.equal(locker.status, 'review_required');
+    assert.equal(locker.availableCount, 0);
+    assert.ok(locker.slots.every(({ status }) => status === 'review_required'));
+    assert.ok(page.nextCursor);
+    const cursorPayload = JSON.parse(Buffer.from(page.nextCursor, 'base64url').toString('utf8'));
+    assert.equal(cursorPayload.position, null);
+    assert.equal(cursorPayload.id, id);
+    cursor = page.nextCursor;
+  }
+
+  for (const number of [1501, 1502, 1503, 1504, 1505, 1506]) {
+    const page = await listLockers({
+      actorSessionToken: ownerToken,
+      limit: 1,
+      cursor,
+    });
+    const [locker] = page.lockers;
+    assert.equal(locker.number, number);
+    assert.equal(locker.status, 'normal');
+    cursor = page.nextCursor;
+    if (number === 1501) {
+      assert.ok(cursor);
+      const previousPage = await listLockers({
+        actorSessionToken: ownerToken,
+        limit: 1,
+        cursor: page.previousCursor,
+      });
+      assert.equal(previousPage.lockers[0].id, expectedInvalidIds.at(-1));
+      assert.equal(previousPage.lockers[0].status, 'review_required');
+    }
+  }
+  assert.equal(cursor, null);
+
+  const sourceAfter = await Locker.collection.find({}).sort({ _id: 1 }).toArray();
+  assert.deepEqual(sourceAfter, sourceBefore);
+  assert.equal(await LockerAnomalyReview.countDocuments({}), anomalyCountBefore);
+  assert.equal(await LockerAssignmentEvent.countDocuments({}), 0);
+});
+
+test('does not match a fractional Decimal128 Locker number to a rounded duplicate number', async () => {
+  const owner = await createStaff();
+  const duplicateNumber = Number.MAX_SAFE_INTEGER - 1;
+  const rawLocker = (id, number) => ({
+    _id: new mongoose.Types.ObjectId(id),
+    number,
+    capacity: 4,
+    slots: rawSlots(),
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+  const fractionalLockerId = '000000000000000000000001';
+  await Locker.collection.dropIndex('uniq_locker_number');
+
+  try {
+    await Locker.collection.insertMany([
+      rawLocker(
+        fractionalLockerId,
+        mongoose.mongo.Decimal128.fromString('9007199254740990.5'),
+      ),
+      rawLocker('000000000000000000000002', duplicateNumber),
+      rawLocker('000000000000000000000003', duplicateNumber),
+    ]);
+    const sourceBefore = await Locker.collection.find({}).sort({ _id: 1 }).toArray();
+    const anomalyCountBefore = await LockerAnomalyReview.countDocuments({});
+
+    const result = await listLockers({
+      actorSessionToken: owner.sessionToken,
+      limit: 10,
+    });
+
+    assert.deepEqual(result.lockers.map(({ id }) => id), [
+      fractionalLockerId,
+      '000000000000000000000002',
+      '000000000000000000000003',
+    ]);
+    assert.equal(result.lockers[0].number, null);
+    assert.equal(result.lockers[0].status, 'review_required');
+    assert.equal(result.lockers[0].availableCount, 0);
+    assert.equal(result.lockers[0].reviewRequiredCount, 4);
+    assert.ok(result.lockers[0].slots.every(
+      ({ status }) => status === 'review_required',
+    ));
+    assert.equal(result.lockers[1].number, duplicateNumber);
+    assert.equal(result.lockers[1].status, 'review_required');
+    assert.equal(result.lockers[2].number, duplicateNumber);
+    assert.equal(result.lockers[2].status, 'review_required');
+
+    const sourceAfter = await Locker.collection.find({}).sort({ _id: 1 }).toArray();
+    assert.deepEqual(sourceAfter, sourceBefore);
+    assert.equal(await LockerAnomalyReview.countDocuments({}), anomalyCountBefore);
+    assert.equal(await LockerAssignmentEvent.countDocuments({}), 0);
+  } finally {
+    await Locker.collection.deleteMany({});
+    await Locker.collection.createIndex(
+      { number: 1 },
+      { unique: true, name: 'uniq_locker_number' },
+    );
+  }
+});
+
+test('lists malformed, quarantined, unresolved, and archived assignments as review-required', async () => {
+  const owner = await createStaff();
+  const archivedMember = await createMember(archivedMemberDetails(owner));
+  const unresolvedMemberId = new mongoose.Types.ObjectId();
+  const makeRawLocker = (number, slots) => ({
+    _id: new mongoose.Types.ObjectId(),
+    number,
+    capacity: 4,
+    slots,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+  const empty = rawSlots();
+  const unresolvedAndArchivedSlots = rawSlots();
+  unresolvedAndArchivedSlots[0].member = unresolvedMemberId;
+  unresolvedAndArchivedSlots[1].member = archivedMember._id;
+  const missingMemberFieldSlots = rawSlots();
+  delete missingMemberFieldSlots[0].member;
+  const missingSlotNumber = rawSlots();
+  delete missingSlotNumber[0].slotNumber;
+  const malformedMemberReference = rawSlots();
+  malformedMemberReference[0].member = 'not-an-object-id';
+  const duplicateSlotNumbers = rawSlots();
+  duplicateSlotNumbers[1].slotNumber = 1;
+  const unexpectedSlotNumbers = rawSlots();
+  unexpectedSlotNumbers[0].slotNumber = 5;
+  const lockers = [
+    makeRawLocker(1301, unresolvedAndArchivedSlots),
+    makeRawLocker(1303, missingMemberFieldSlots),
+    makeRawLocker(1304, duplicateSlotNumbers),
+    makeRawLocker(1305, unexpectedSlotNumbers),
+    makeRawLocker(1306, missingSlotNumber),
+    makeRawLocker(1307, malformedMemberReference),
+    makeRawLocker(1308, empty),
+  ];
+  await Locker.collection.insertMany(lockers);
+  await LockerAnomalyReview.collection.insertOne({
+    _id: 'locker-anomaly:test-pending-review',
+    anomalyType: 'malformed-locker-layout',
+    lockerId: lockers[6]._id,
+    anomalyIdentity: 'layout:test',
+    sourceRecord: lockers[6],
+    reason: 'Existing pending review',
+    detectedAt: new Date(),
+    status: 'pending',
+    memberId: null,
+    unresolvedReference: null,
+  });
+  const sourceBefore = await Locker.collection.find({}).sort({ number: 1 }).toArray();
+  const anomalyCountBefore = await LockerAnomalyReview.countDocuments({});
+
+  const result = await listLockers({ actorSessionToken: owner.sessionToken, limit: 10 });
+  const byNumber = new Map(result.lockers.map((locker) => [locker.number, locker]));
+  for (const number of [1303, 1304, 1305, 1306, 1307]) {
+    assert.equal(byNumber.get(number).status, 'review_required');
+    assert.equal(byNumber.get(number).availableCount, 0);
+    assert.equal(byNumber.get(number).reviewRequiredCount, 4);
+    assert.ok(byNumber.get(number).slots.every(({ status }) => status === 'review_required'));
+  }
+  const unresolved = byNumber.get(1301);
+  assert.equal(unresolved.status, 'review_required');
+  assert.equal(unresolved.slots[0].status, 'review_required');
+  assert.equal(unresolved.slots[1].status, 'review_required');
+  assert.equal(unresolved.slots[0].member, null);
+  assert.equal(unresolved.slots[1].member, null);
+  assert.equal(unresolved.availableCount, 2);
+  assert.equal(JSON.stringify(unresolved).includes(archivedMember.fullName), false);
+  assert.equal(JSON.stringify(unresolved).includes(archivedMember.phone), false);
+  assert.equal(byNumber.get(1308).status, 'review_required');
+  assert.ok(byNumber.get(1308).slots.every(({ status }) => status === 'review_required'));
+
+  const sourceAfter = await Locker.collection.find({}).sort({ number: 1 }).toArray();
+  assert.deepEqual(sourceAfter, sourceBefore);
+  assert.equal(await LockerAnomalyReview.countDocuments({}), anomalyCountBefore);
+  assert.equal(await LockerAssignmentEvent.countDocuments({}), 0);
+});
+
+test('queries assignment history by each supported filter with stable keyset pagination', async () => {
+  const owner = await createStaff();
+  const firstMember = await createMember();
+  const secondMember = await createMember();
+  const firstLocker = await createLockerRecord(owner, 1401);
+  const secondLocker = await createLockerRecord(owner, 1402);
+  const timestamp = new Date('2026-12-15T10:00:00.000Z');
+  const actorSnapshot = {
+    id: String(owner._id),
+    name: owner.name,
+    role: owner.role,
+  };
+  const events = [
+    {
+      _id: new mongoose.Types.ObjectId('000000000000000000000001'),
+      member: firstMember._id,
+      locker: firstLocker._id,
+      slotNumber: 1,
+      action: 'assigned',
+      actorStaffId: owner._id,
+      createdAt: timestamp,
+    },
+    {
+      _id: new mongoose.Types.ObjectId('000000000000000000000002'),
+      member: firstMember._id,
+      locker: firstLocker._id,
+      slotNumber: 2,
+      action: 'released',
+      actorStaffId: owner._id,
+      actorSnapshot,
+      createdAt: timestamp,
+    },
+    {
+      _id: new mongoose.Types.ObjectId('000000000000000000000003'),
+      member: secondMember._id,
+      locker: secondLocker._id,
+      slotNumber: 1,
+      action: 'assigned',
+      actorStaffId: owner._id,
+      createdAt: timestamp,
+    },
+  ];
+  await LockerAssignmentEvent.collection.insertMany(events);
+  const sourceBefore = await LockerAssignmentEvent.collection.find({}).sort({ _id: 1 }).toArray();
+
+  const byLocker = await getLockerAssignmentHistory({
+    actorSessionToken: owner.sessionToken,
+    lockerNumber: firstLocker.number,
+  });
+  assert.equal(byLocker.events.length, 2);
+  assert.deepEqual(byLocker.events.map(({ id }) => id), [
+    String(events[1]._id),
+    String(events[0]._id),
+  ]);
+  assert.equal(byLocker.events[0].lockerNumber, firstLocker.number);
+  assert.deepEqual(byLocker.events[0].actor, actorSnapshot);
+  assert.deepEqual(Object.keys(byLocker.events[0]).sort(), [
+    'id',
+    'lockerNumber',
+    'slotNumber',
+    'action',
+    'member',
+    'actor',
+    'createdAt',
+  ].sort());
+
+  const bySlot = await getLockerAssignmentHistory({
+    actorSessionToken: owner.sessionToken,
+    slotNumber: 2,
+  });
+  assert.deepEqual(bySlot.events.map(({ id }) => id), [String(events[1]._id)]);
+
+  const byMember = await getLockerAssignmentHistory({
+    actorSessionToken: owner.sessionToken,
+    memberId: String(firstMember._id),
+  });
+  assert.equal(byMember.events.length, 2);
+  const byPublicMemberId = await getLockerAssignmentHistory({
+    actorSessionToken: owner.sessionToken,
+    memberId: firstMember.memberId,
+  });
+  assert.equal(byPublicMemberId.events.length, 2);
+  const maxPage = await getLockerAssignmentHistory({
+    actorSessionToken: owner.sessionToken,
+    lockerNumber: firstLocker.number,
+    limit: 100,
+  });
+  assert.equal(maxPage.pageSize, 100);
+  assert.equal(maxPage.events.length, 2);
+
+  const combined = await getLockerAssignmentHistory({
+    actorSessionToken: owner.sessionToken,
+    lockerNumber: firstLocker.number,
+    slotNumber: 2,
+    memberId: firstMember.memberId,
+  });
+  assert.deepEqual(combined.events.map(({ id }) => id), [String(events[1]._id)]);
+
+  const page = await getLockerAssignmentHistory({
+    actorSessionToken: owner.sessionToken,
+    lockerNumber: firstLocker.number,
+    limit: 1,
+  });
+  assert.equal(page.pageSize, 1);
+  assert.equal(page.events[0].id, String(events[1]._id));
+  assert.ok(page.nextCursor);
+  const nextPage = await getLockerAssignmentHistory({
+    actorSessionToken: owner.sessionToken,
+    lockerNumber: firstLocker.number,
+    limit: 1,
+    cursor: page.nextCursor,
+  });
+  assert.equal(nextPage.events[0].id, String(events[0]._id));
+  assert.equal(Object.hasOwn(nextPage.events[0], 'actor'), false);
+
+  await assert.rejects(
+    getLockerAssignmentHistory({ actorSessionToken: owner.sessionToken }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+  await assert.rejects(
+    getLockerAssignmentHistory({
+      actorSessionToken: owner.sessionToken,
+      lockerNumber: firstLocker.number,
+      slotNumber: 5,
+    }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+  await assert.rejects(
+    getLockerAssignmentHistory({
+      actorSessionToken: owner.sessionToken,
+      lockerNumber: firstLocker.number,
+      limit: 1,
+      cursor: page.nextCursor,
+      slotNumber: 1,
+    }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+  await assert.rejects(
+    getLockerAssignmentHistory({
+      actorSessionToken: owner.sessionToken,
+      lockerNumber: firstLocker.number,
+      cursor: 'not-a-cursor',
+    }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+  await assert.rejects(
+    getLockerAssignmentHistory({
+      actorSessionToken: owner.sessionToken,
+      slotNumber: 1,
+      limit: 101,
+    }),
+    (error) => error.code === 'INVALID_INPUT',
+  );
+
+  const sourceAfter = await LockerAssignmentEvent.collection.find({}).sort({ _id: 1 }).toArray();
+  assert.deepEqual(sourceAfter, sourceBefore);
+});
+
+test('read services reject missing, expired, revoked, deactivated, and stale sessions', async () => {
+  const actors = await Promise.all([
+    createStaff(),
+    createStaff(),
+    createStaff(),
+    createStaff(),
+  ]);
+  const [expired, revoked, deactivated, stale] = actors;
+  const expiredAt = new Date(Date.now() - 60_000);
+  await Session.collection.updateOne(
+    { tokenHash: hashOpaqueToken(expired.sessionToken) },
+    { $set: { idleExpiresAt: expiredAt, cleanupAt: expiredAt } },
+  );
+  const revokedAt = new Date();
+  await Session.collection.updateOne(
+    { tokenHash: hashOpaqueToken(revoked.sessionToken) },
+    { $set: { revokedAt, cleanupAt: revokedAt, revocationReason: 'logout' } },
+  );
+  await Staff.collection.updateOne({ _id: deactivated._id }, { $set: { status: 'deactivated' } });
+  await Staff.collection.updateOne({ _id: stale._id }, { $inc: { authVersion: 1 } });
+
+  for (const actorSessionToken of [
+    undefined,
+    expired.sessionToken,
+    revoked.sessionToken,
+    deactivated.sessionToken,
+    stale.sessionToken,
+  ]) {
+    await assert.rejects(
+      listLockers({ actorSessionToken }),
+      (error) => error.code === 'SESSION_INVALID' || error.code === 'INVALID_INPUT',
+    );
+    await assert.rejects(
+      getLockerAssignmentHistory({
+        actorSessionToken,
+        slotNumber: 1,
+      }),
+      (error) => error.code === 'SESSION_INVALID' || error.code === 'INVALID_INPUT',
+    );
+  }
 });

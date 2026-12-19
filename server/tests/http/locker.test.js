@@ -265,6 +265,91 @@ test('assigns, reassigns, and releases with session-derived actor attribution', 
   }));
 });
 
+test('lists Lockers and reads filtered assignment history for Owners and Receptionists', async () => {
+  const owner = await createLoggedInStaff('owner', 1);
+  const receptionist = await createLoggedInStaff('receptionist', 2);
+  const member = await createMember({
+    address: 'Private address',
+    emergencyContact: 'Private emergency contact',
+    balanceDueCents: 500,
+  });
+  const locker = await createLockerViaHttp(owner, 25);
+  const assigned = await mutation(
+    owner.agent,
+    'post',
+    `/api/lockers/${locker.number}/slots/2/assignment`,
+    owner.csrfToken,
+    { memberId: String(member._id) },
+  );
+  assert.equal(assigned.status, 201, JSON.stringify(assigned.body));
+  const anomalyCountBefore = await LockerAnomalyReview.countDocuments({});
+
+  const ownerList = await owner.agent
+    .get('/api/lockers')
+    .set('Origin', ORIGIN);
+  assert.equal(ownerList.status, 200, JSON.stringify(ownerList.body));
+  assert.equal(ownerList.body.data.pageSize, 25);
+  assert.equal(ownerList.body.data.lockers[0].number, locker.number);
+  assert.equal(ownerList.body.data.lockers[0].status, 'normal');
+  assert.equal(ownerList.body.data.lockers[0].occupiedCount, 1);
+  assert.equal(ownerList.body.data.lockers[0].availableCount, 3);
+  assert.deepEqual(ownerList.body.data.lockers[0].slots.map(({ slotNumber }) => slotNumber), [1, 2, 3, 4]);
+  assert.deepEqual(ownerList.body.data.lockers[0].slots[1].member, {
+    id: String(member._id),
+    memberId: member.memberId,
+    fullName: member.fullName,
+    photoUrl: null,
+  });
+  assert.equal(Object.hasOwn(ownerList.body.data.lockers[0], '__v'), false);
+  const listingJson = JSON.stringify(ownerList.body);
+  for (const privateValue of [member.phone, member.address, member.emergencyContact]) {
+    assert.equal(listingJson.includes(privateValue), false);
+  }
+  assertSafeResponse(ownerList, owner.sessionToken);
+
+  const receptionistList = await receptionist.agent
+    .get('/api/lockers?limit=1')
+    .set('Origin', ORIGIN);
+  assert.equal(receptionistList.status, 200, JSON.stringify(receptionistList.body));
+  assert.equal(receptionistList.body.data.pageSize, 1);
+
+  const history = await receptionist.agent
+    .get(`/api/locker-assignments?memberId=${member.memberId}`)
+    .set('Origin', ORIGIN);
+  assert.equal(history.status, 200, JSON.stringify(history.body));
+  assert.equal(history.body.data.events.length, 1);
+  assert.equal(history.body.data.events[0].lockerNumber, locker.number);
+  assert.equal(history.body.data.events[0].action, 'assigned');
+  assert.deepEqual(history.body.data.events[0].actor, {
+    id: String(owner.staff._id),
+    name: owner.staff.name,
+    role: owner.staff.role,
+  });
+  assert.equal(Object.hasOwn(history.body.data.events[0], 'actorStaffId'), false);
+  assert.equal(JSON.stringify(history.body).includes(member.phone), false);
+  assertSafeResponse(history, receptionist.sessionToken);
+
+  const missingFilter = await receptionist.agent
+    .get('/api/locker-assignments')
+    .set('Origin', ORIGIN);
+  assert.equal(missingFilter.status, 400);
+  const invalidFilter = await receptionist.agent
+    .get('/api/locker-assignments?slotNumber=5')
+    .set('Origin', ORIGIN);
+  assert.equal(invalidFilter.status, 400);
+  const invalidCursor = await receptionist.agent
+    .get('/api/lockers?cursor=not-a-cursor')
+    .set('Origin', ORIGIN);
+  assert.equal(invalidCursor.status, 400);
+
+  const unauthenticated = await request(app)
+    .get('/api/lockers')
+    .set('Origin', ORIGIN);
+  assert.equal(unauthenticated.status, 401);
+  assert.equal(unauthenticated.body.error.code, 'SESSION_INVALID');
+  assert.equal(await LockerAnomalyReview.countDocuments({}), anomalyCountBefore);
+});
+
 test('Owner archive releases assigned slots and preserves payment history', async () => {
   const owner = await createLoggedInStaff('owner', 1);
   const member = await createMember();
